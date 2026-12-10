@@ -102,6 +102,20 @@ def _fit_face_landmarks(
     mesh.fix_normals()
 
 
+def _remove_occluding_front_faces(mesh: trimesh.Trimesh) -> None:
+    triangles = np.asarray(mesh.vertices, dtype=np.float64)[mesh.faces]
+    remove_faces = (
+        (triangles[:, :, 2].max(axis=1) > 10.0)
+        & (triangles[:, :, 0].max(axis=1) > -72.0)
+        & (triangles[:, :, 0].min(axis=1) < 72.0)
+        & (triangles[:, :, 1].max(axis=1) > -98.0)
+        & (triangles[:, :, 1].min(axis=1) < 88.0)
+    )
+    mesh.update_faces(~remove_faces)
+    mesh.remove_unreferenced_vertices()
+    mesh.fix_normals()
+
+
 class ParametricHeadEarProxy(HeadEarTemplateInterface):
     @property
     def template_name(self) -> str:
@@ -125,6 +139,7 @@ class ParametricHeadEarProxy(HeadEarTemplateInterface):
                     mesh,
                     np.asarray(face_landmarks, dtype=np.float64),
                 )
+                _remove_occluding_front_faces(mesh)
         if shape_params and "scale" in shape_params:
             mesh.apply_scale(float(shape_params["scale"]))
         return mesh

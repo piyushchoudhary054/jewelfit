@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import os
+from typing import Any
 from urllib.request import urlopen
 import uuid
 
@@ -26,9 +27,61 @@ class FaceLandmarkObservation:
     image_path: Path
     points_xyz: NDArray[np.float64]
     normalized_xyz: NDArray[np.float64]
+    triangles: NDArray[np.int32]
     eye_center_px: tuple[float, float]
     pixels_per_mm_x: float
     pixels_per_mm_y: float
+
+
+def _face_mesh_triangles(mp: Any) -> NDArray[np.int32]:
+    vision = mp.tasks.vision
+    connections_type = getattr(vision, "FaceLandmarksConnections", None)
+    if connections_type is not None:
+        connections = getattr(connections_type, "FACE_LANDMARKS_TESSELATION", None)
+    else:
+        connections = None
+    if connections is None:
+        try:
+            connections = mp.solutions.face_mesh.FACEMESH_TESSELATION
+        except AttributeError as exc:
+            raise RuntimeError("MediaPipe face tessellation connections are unavailable.") from exc
+
+    connection_pairs: list[tuple[int, int]] = []
+    for connection in connections:
+        if hasattr(connection, "start"):
+            connection_pairs.append((int(connection.start), int(connection.end)))
+        else:
+            connection_pairs.append((int(connection[0]), int(connection[1])))
+    pairs = np.asarray(connection_pairs, dtype=np.int32)
+    if pairs.ndim != 2 or pairs.shape[1] != 2:
+        raise RuntimeError("MediaPipe returned invalid face tessellation connections.")
+
+    if len(pairs) % 3 == 0:
+        triplets = pairs.reshape(-1, 3, 2)
+        if (
+            np.array_equal(triplets[:, 0, 1], triplets[:, 1, 0])
+            and np.array_equal(triplets[:, 1, 1], triplets[:, 2, 0])
+            and np.array_equal(triplets[:, 2, 1], triplets[:, 0, 0])
+        ):
+            return triplets[:, :, 0].copy()
+
+    neighbors: list[set[int]] = [set() for _ in range(478)]
+    for start, end in pairs:
+        neighbors[int(start)].add(int(end))
+        neighbors[int(end)].add(int(start))
+
+    triangles: list[tuple[int, int, int]] = []
+    for first, adjacent in enumerate(neighbors):
+        for second in sorted(index for index in adjacent if index > first):
+            common = neighbors[first].intersection(neighbors[second])
+            triangles.extend(
+                (first, second, third)
+                for third in sorted(common)
+                if third > second
+            )
+    if not triangles:
+        raise RuntimeError("MediaPipe face tessellation contains no triangles.")
+    return np.asarray(triangles, dtype=np.int32)
 
 
 def ensure_face_landmarker_model(model_path: Path = MODEL_PATH) -> Path:
@@ -79,6 +132,7 @@ def detect_face_observation(
         running_mode=mp.tasks.vision.RunningMode.IMAGE,
         num_faces=1,
     )
+    triangles = _face_mesh_triangles(mp)
 
     best_score = -1.0
     best_observation: FaceLandmarkObservation | None = None
@@ -129,9 +183,10 @@ def detect_face_observation(
                 image_path=image_path,
                 points_xyz=relative,
                 normalized_xyz=coordinates,
+                triangles=triangles,
                 eye_center_px=(float(eye_center[0] * width), float(eye_center[1] * height)),
-                pixels_per_mm_x=width * scale,
-                pixels_per_mm_y=height * scale,
+                pixels_per_mm_x=1.0 / scale,
+                pixels_per_mm_y=1.0 / scale,
             )
 
     return best_observation

@@ -153,7 +153,13 @@ export default function TryOnCanvas({
         const materials = Array.isArray(child.material) ? child.material : [child.material];
         materials.forEach((material) => {
           if (material instanceof THREE.MeshStandardMaterial) {
+            if (material.map) {
+              material.map.colorSpace = THREE.SRGBColorSpace;
+              material.map.needsUpdate = true;
+            }
             material.flatShading = false;
+            material.roughness = 0.65;
+            material.metalness = 0.02;
             material.needsUpdate = true;
           }
         });

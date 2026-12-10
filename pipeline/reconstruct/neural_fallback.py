@@ -125,15 +125,20 @@ class NeuralFallbackBackend(ReconstructionBackend):
             reproj_err = 1.15
 
         if face_observation is not None:
-            apply_face_texture(mesh, face_observation)
+            mesh = apply_face_texture(mesh, face_observation)
 
         out_glb = session_dir / "reconstructed.glb"
         mesh.export(out_glb)
 
+        point_count = (
+            sum(len(geometry.vertices) for geometry in mesh.geometry.values())
+            if isinstance(mesh, trimesh.Scene)
+            else len(mesh.vertices)
+        )
         elapsed = round(time.perf_counter() - t0, 3)
         return ReconstructionResult(
             mesh_glb_path=str(out_glb),
-            point_count=int(len(mesh.vertices)),
+            point_count=int(point_count),
             mean_reprojection_error_px=reproj_err,
             backend_name="mediapipe_face_mesh" if face_observation is not None else "neural_fallback",
             runtime_sec=elapsed,

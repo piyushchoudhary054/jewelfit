@@ -9,8 +9,12 @@ import pytest
 
 from pipeline.ingest import ingest_media
 from pipeline.landmarks.ear_anchors import solve_ear_anchors
-from pipeline.landmarks.face_mesh import FaceLandmarkObservation
-from pipeline.reconstruct.face_texture import FACE_OVAL_INDICES, apply_face_texture
+from pipeline.landmarks.face_mesh import FaceLandmarkObservation, _face_mesh_triangles
+from pipeline.reconstruct.face_texture import (
+    FACE_OVAL_INDICES,
+    SKIN_SAMPLE_INDICES,
+    apply_face_texture,
+)
 from pipeline.reconstruct.neural_fallback import NeuralFallbackBackend
 from scripts.generate_synthetic_data import generate_synthetic_dataset
 from pipeline.templates.parametric_proxy import ParametricHeadEarProxy
@@ -48,9 +52,16 @@ def _face_observation(image_path: Path):
         image_path=image_path,
         points_xyz=_face_landmarks(),
         normalized_xyz=normalized,
+        triangles=np.column_stack(
+            (
+                np.zeros(476, dtype=np.int32),
+                np.arange(1, 477, dtype=np.int32),
+                np.arange(2, 478, dtype=np.int32),
+            )
+        ),
         eye_center_px=eye_center_px,
-        pixels_per_mm_x=image_width * scale,
-        pixels_per_mm_y=image_height * scale,
+        pixels_per_mm_x=1.0 / scale,
+        pixels_per_mm_y=1.0 / scale,
     )
 
 
@@ -61,30 +72,74 @@ def test_detailed_proxy_deforms_to_478_face_landmarks():
 
     assert proxy.template_name == "detailed_parametric_head_ear_v2"
     assert len(base_mesh.vertices) > 5000
-    assert np.max(np.abs(fitted_mesh.vertices - base_mesh.vertices)) > 1.0
+    assert len(fitted_mesh.vertices) < len(base_mesh.vertices)
+    assert np.max(np.abs(fitted_mesh.bounds - base_mesh.bounds)) > 1.0
+
+
+def test_mediapipe_tessellation_covers_face_landmark_indices():
+    import mediapipe as mp
+
+    triangles = _face_mesh_triangles(mp)
+
+    assert triangles.ndim == 2
+    assert triangles.shape[1] == 3
+    assert len(triangles) >= 800
+    assert triangles.min() >= 0
+    assert triangles.max() < 478
 
 
 def test_face_texture_projects_photo_and_blends_skin_uvs(tmp_path):
     photo_path = tmp_path / "face.png"
     Image.new("RGB", (256, 256), color=(150, 100, 90)).save(photo_path)
     observation = _face_observation(photo_path)
-    mesh = ParametricHeadEarProxy().generate_mesh(
+    photo_pixels = np.asarray(Image.open(photo_path)).copy()
+    sample_colors = (
+        (200, 100, 80),
+        (180, 100, 80),
+        (160, 100, 80),
+        (140, 100, 80),
+        (120, 100, 80),
+    )
+    for index, color in zip(SKIN_SAMPLE_INDICES, sample_colors):
+        x = int(observation.normalized_xyz[index, 0] * photo_pixels.shape[1])
+        y = int(observation.normalized_xyz[index, 1] * photo_pixels.shape[0])
+        photo_pixels[y - 2 : y + 3, x - 2 : x + 3] = color
+    Image.fromarray(photo_pixels).save(photo_path)
+    shell_mesh = ParametricHeadEarProxy().generate_mesh(
         {"face_landmarks_xyz": observation.points_xyz}
     )
 
-    apply_face_texture(mesh, observation)
-    uv = np.asarray(mesh.visual.uv)
-    material = mesh.visual.material
+    scene = apply_face_texture(shell_mesh, observation)
+    shell = scene.geometry["skin_head_ears"]
+    face = scene.geometry["mediapipe_face"]
+    bridge = scene.geometry["face_shell_blend"]
 
-    assert uv.shape == (len(mesh.vertices), 2)
-    assert np.any(uv[:, 0] < 0.5)
-    assert np.any(uv[:, 0] > 0.5)
-    assert material.baseColorTexture is not None
+    assert np.allclose(face.visual.uv, observation.normalized_xyz[:, :2])
+    assert np.allclose(
+        face.vertices - observation.points_xyz,
+        np.tile([0.0, 0.0, 3.0], (len(face.vertices), 1)),
+    )
+    assert len(bridge.faces) > 0
+    assert np.allclose(shell.visual.material.baseColorFactor[:3], [160, 100, 80])
+
+    shell_triangles = shell.vertices[shell.faces]
+    occlusion_region = (
+        (shell_triangles[:, :, 2].max(axis=1) > 10.0)
+        & (shell_triangles[:, :, 0].max(axis=1) > -72.0)
+        & (shell_triangles[:, :, 0].min(axis=1) < 72.0)
+        & (shell_triangles[:, :, 1].max(axis=1) > -98.0)
+        & (shell_triangles[:, :, 1].min(axis=1) < 88.0)
+    )
+    assert not np.any(occlusion_region)
 
     glb_path = tmp_path / "textured_head.glb"
-    mesh.export(glb_path)
-    loaded = trimesh.load(glb_path, force="mesh")
-    assert loaded.visual.material.baseColorTexture is not None
+    scene.export(glb_path)
+    loaded = trimesh.load(glb_path, force="scene")
+    loaded_face = loaded.geometry["mediapipe_face"]
+    loaded_shell = loaded.geometry["skin_head_ears"]
+    assert loaded_face.visual.material.baseColorTexture is not None
+    assert np.allclose(loaded_face.visual.uv, observation.normalized_xyz[:, :2])
+    assert np.allclose(loaded_shell.visual.material.baseColorFactor[:3], [160, 100, 80])
 
 
 def test_neural_fallback_uses_detected_face_landmarks(tmp_path, monkeypatch):
@@ -105,8 +160,9 @@ def test_neural_fallback_uses_detected_face_landmarks(tmp_path, monkeypatch):
     assert result.backend_name == "mediapipe_face_mesh"
     assert result.point_count > 5000
     assert Path(result.mesh_glb_path).is_file()
-    loaded = trimesh.load(result.mesh_glb_path, force="mesh")
-    assert loaded.visual.material.baseColorTexture is not None
+    loaded = trimesh.load(result.mesh_glb_path, force="scene")
+    assert "mediapipe_face" in loaded.geometry
+    assert loaded.geometry["mediapipe_face"].visual.material.baseColorTexture is not None
 
 
 def test_neural_fallback_rejects_uploads_without_a_face(tmp_path, monkeypatch):
