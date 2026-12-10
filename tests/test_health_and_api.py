@@ -74,7 +74,14 @@ def test_health_and_session_lifecycle(tmp_path, monkeypatch):
         # List seeded jewelry assets
         assets_res = client.get("/api/v1/assets")
         assert assets_res.status_code == 200
-        assert len(assets_res.json()) >= 2
+        assets = assets_res.json()
+        assert len(assets) >= 3
+        assert {"stud", "ear_cuff", "hoop"} <= {asset["category"] for asset in assets}
+        for asset in assets:
+            model_res = client.get(asset["glb_url"])
+            assert model_res.status_code == 200
+            assert model_res.content[:4] == b"glTF"
+        assert client.get("/api/v1/assets/not-an-asset/model.glb").status_code == 404
 
         # Create synthetic scan session & run job synchronously
         s_res = client.post("/api/v1/sessions", json={"name": "Test Ear Scan", "source_type": "synthetic"})

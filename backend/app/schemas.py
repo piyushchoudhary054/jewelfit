@@ -52,6 +52,7 @@ class AssetOut(BaseModel):
     name: str
     category: str
     glb_path: str
+    glb_url: str
     default_scale_mm: float
     anchor_target: str
 

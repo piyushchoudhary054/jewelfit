@@ -31,6 +31,15 @@ export interface UploadedScanResponse {
   job: ReconstructionJob;
 }
 
+export interface JewelryAsset {
+  id: string;
+  name: string;
+  category: string;
+  glb_url: string;
+  default_scale_mm: number;
+  anchor_target: "lobe" | "helix";
+}
+
 async function responseError(response: Response): Promise<Error> {
   const body = await response.json().catch(() => null);
   return new Error(body?.detail || `Request failed (${response.status}).`);
@@ -53,6 +62,12 @@ export async function createAndRunSyntheticSession() {
   const updatedRes = await fetch(`${API_BASE}/api/v1/sessions/${session.id}`);
   if (!updatedRes.ok) throw await responseError(updatedRes);
   return updatedRes.json();
+}
+
+export async function getJewelryAssets(): Promise<JewelryAsset[]> {
+  const response = await fetch(`${API_BASE}/api/v1/assets`);
+  if (!response.ok) throw await responseError(response);
+  return response.json();
 }
 
 export async function uploadScan(file: File, consent: boolean): Promise<UploadedScanResponse> {

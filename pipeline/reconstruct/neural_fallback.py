@@ -17,7 +17,8 @@ from PIL import Image
 import trimesh
 
 from pipeline.reconstruct.base import ReconstructionBackend, ReconstructionResult
-from pipeline.landmarks.face_mesh import detect_face_landmarks_3d
+from pipeline.landmarks.face_mesh import FaceLandmarkObservation, detect_face_observation
+from pipeline.reconstruct.face_texture import apply_face_texture
 from pipeline.templates.parametric_proxy import ParametricHeadEarProxy
 
 
@@ -53,18 +54,18 @@ class NeuralFallbackBackend(ReconstructionBackend):
         # If calibrated camera extrinsics exist (e.g. synthetic or SfM-posed run),
         # triangulate foreground silhouette/feature rays; otherwise fit metric proxy
         cameras_file = session_dir / "cameras.json"
-        face_landmarks = None
+        face_observation: FaceLandmarkObservation | None = None
         if not cameras_file.exists():
-            face_landmarks = detect_face_landmarks_3d(view_files)
-            if face_landmarks is None:
+            face_observation = detect_face_observation(view_files)
+            if face_observation is None:
                 raise ValueError(
                     "No face was detected in the uploaded images. Use a clear, "
                     "front-facing photo or video with the face visible."
                 )
 
         shape_params = (
-            {"face_landmarks_xyz": face_landmarks}
-            if face_landmarks is not None
+            {"face_landmarks_xyz": face_observation.points_xyz}
+            if face_observation is not None
             else {}
         )
         if cameras_file.exists():
@@ -123,6 +124,9 @@ class NeuralFallbackBackend(ReconstructionBackend):
             mesh = proxy.generate_mesh(shape_params=shape_params)
             reproj_err = 1.15
 
+        if face_observation is not None:
+            apply_face_texture(mesh, face_observation)
+
         out_glb = session_dir / "reconstructed.glb"
         mesh.export(out_glb)
 
@@ -131,7 +135,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
             mesh_glb_path=str(out_glb),
             point_count=int(len(mesh.vertices)),
             mean_reprojection_error_px=reproj_err,
-            backend_name="mediapipe_face_mesh" if face_landmarks is not None else "neural_fallback",
+            backend_name="mediapipe_face_mesh" if face_observation is not None else "neural_fallback",
             runtime_sec=elapsed,
             peak_vram_mb=self._measure_vram_mb(),
         )

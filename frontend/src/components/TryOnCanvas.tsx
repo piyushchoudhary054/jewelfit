@@ -133,13 +133,15 @@ export default function TryOnCanvas({
 
     loader.load(headGlbUrl, (gltf) => {
       gltf.scene.traverse((child) => {
-        if ((child as THREE.Mesh).isMesh) {
-          (child as THREE.Mesh).material = new THREE.MeshStandardMaterial({
-            color: 0xd9a794,
-            roughness: 0.52,
-            metalness: 0.04,
-          });
-        }
+        if (!(child instanceof THREE.Mesh)) return;
+        child.geometry.computeVertexNormals();
+        const materials = Array.isArray(child.material) ? child.material : [child.material];
+        materials.forEach((material) => {
+          if (material instanceof THREE.MeshStandardMaterial) {
+            material.flatShading = false;
+            material.needsUpdate = true;
+          }
+        });
       });
       group.add(gltf.scene);
     });
@@ -162,9 +164,22 @@ export default function TryOnCanvas({
 
     loader.load(jewelryGlbUrl, (gltf) => {
       gltf.scene.traverse((child) => {
-        if ((child as THREE.Mesh).isMesh) {
-          (child as THREE.Mesh).material = new THREE.MeshStandardMaterial(METAL_COLORS[metalFinish]);
-        }
+        if (!(child instanceof THREE.Mesh)) return;
+        child.geometry.computeVertexNormals();
+        const sourceMaterials = Array.isArray(child.material) ? child.material : [child.material];
+        const finish = METAL_COLORS[metalFinish];
+        const materials = sourceMaterials.map((material) => {
+          const adjusted = material instanceof THREE.MeshStandardMaterial
+            ? material.clone()
+            : new THREE.MeshStandardMaterial();
+          adjusted.color.setHex(finish.color);
+          adjusted.metalness = finish.metalness;
+          adjusted.roughness = finish.roughness;
+          adjusted.flatShading = false;
+          adjusted.needsUpdate = true;
+          return adjusted;
+        });
+        child.material = Array.isArray(child.material) ? materials : materials[0];
       });
       group.add(gltf.scene);
     });

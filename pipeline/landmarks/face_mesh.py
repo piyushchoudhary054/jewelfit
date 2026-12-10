@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import os
 from urllib.request import urlopen
@@ -18,6 +19,16 @@ MODEL_URL = (
 )
 MODEL_PATH = Path(__file__).resolve().parents[2] / "models" / "face_landmarker.task"
 MAX_MODEL_BYTES = 50 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class FaceLandmarkObservation:
+    image_path: Path
+    points_xyz: NDArray[np.float64]
+    normalized_xyz: NDArray[np.float64]
+    eye_center_px: tuple[float, float]
+    pixels_per_mm_x: float
+    pixels_per_mm_y: float
 
 
 def ensure_face_landmarker_model(model_path: Path = MODEL_PATH) -> Path:
@@ -49,11 +60,11 @@ def ensure_face_landmarker_model(model_path: Path = MODEL_PATH) -> Path:
     return model_path
 
 
-def detect_face_landmarks_3d(
+def detect_face_observation(
     image_paths: list[Path],
     model_path: Path = MODEL_PATH,
-) -> NDArray[np.float64] | None:
-    """Return the best frontal face as 478 template-space points in millimeters."""
+) -> FaceLandmarkObservation | None:
+    """Return the most frontal detected face and its metric/image coordinates."""
     if not image_paths:
         return None
 
@@ -70,7 +81,7 @@ def detect_face_landmarks_3d(
     )
 
     best_score = -1.0
-    best_landmarks: NDArray[np.float64] | None = None
+    best_observation: FaceLandmarkObservation | None = None
     with mp.tasks.vision.FaceLandmarker.create_from_options(options) as landmarker:
         for image_path in image_paths:
             with Image.open(image_path) as image:
@@ -114,6 +125,21 @@ def detect_face_landmarks_3d(
             relative[:, 1] = (eye_center[1] - coordinates[:, 1]) * height * scale + 23.0
             relative[:, 2] = -(coordinates[:, 2] - eye_center[2]) * width * scale
             best_score = frontal_score
-            best_landmarks = relative
+            best_observation = FaceLandmarkObservation(
+                image_path=image_path,
+                points_xyz=relative,
+                normalized_xyz=coordinates,
+                eye_center_px=(float(eye_center[0] * width), float(eye_center[1] * height)),
+                pixels_per_mm_x=width * scale,
+                pixels_per_mm_y=height * scale,
+            )
 
-    return best_landmarks
+    return best_observation
+
+
+def detect_face_landmarks_3d(
+    image_paths: list[Path],
+    model_path: Path = MODEL_PATH,
+) -> NDArray[np.float64] | None:
+    observation = detect_face_observation(image_paths, model_path)
+    return observation.points_xyz if observation is not None else None

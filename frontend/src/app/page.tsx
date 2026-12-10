@@ -6,8 +6,10 @@ import {
   API_BASE,
   createAndRunSyntheticSession,
   EarAnchorsResponse,
+  getJewelryAssets,
   getReconstructionJob,
   getSessionAnchors,
+  JewelryAsset,
   ReconstructionJob,
   uploadScan,
 } from "@/lib/api";
@@ -38,6 +40,8 @@ export default function StudioPage() {
   const [anchors, setAnchors] = useState<EarAnchorsResponse | null>(null);
   const [earSide, setEarSide] = useState<"left" | "right">("left");
   const [target, setTarget] = useState<"lobe" | "helix">("lobe");
+  const [jewelryAssets, setJewelryAssets] = useState<JewelryAsset[]>([]);
+  const [selectedAssetId, setSelectedAssetId] = useState("");
   const [metalFinish, setMetalFinish] = useState<MetalFinish>("yellow_gold");
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>("left_ear");
   const [offsetMm, setOffsetMm] = useState<[number, number, number]>([0, 0, 0]);
@@ -60,6 +64,22 @@ export default function StudioPage() {
         recorder.stop();
       }
       captureStreamRef.current?.getTracks().forEach((track) => track.stop());
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    getJewelryAssets()
+      .then((assets) => {
+        if (active) setJewelryAssets(assets);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setErrorMessage(error instanceof Error ? error.message : "Could not load jewelry assets.");
+        }
+      });
+    return () => {
+      active = false;
     };
   }, []);
 
@@ -266,6 +286,12 @@ export default function StudioPage() {
   };
 
   const activeAnchor = anchors?.ears?.[earSide]?.targets?.[target] ?? null;
+  const targetAssets = jewelryAssets.filter((asset) => asset.anchor_target === target);
+  const selectedAsset =
+    targetAssets.find((asset) => asset.id === selectedAssetId) ?? targetAssets[0] ?? null;
+  const jewelryGlbUrl = selectedAsset
+    ? new URL(selectedAsset.glb_url, `${API_BASE}/`).toString()
+    : null;
 
   return (
     <main style={{ maxWidth: 1200, margin: "0 auto", padding: "24px" }}>
@@ -399,7 +425,7 @@ export default function StudioPage() {
       <div style={{ display: "grid", gridTemplateColumns: "1fr 300px", gap: 20 }}>
         <TryOnCanvas
           headGlbUrl={headGlbUrl}
-          jewelryGlbUrl={null}
+          jewelryGlbUrl={jewelryGlbUrl}
           anchor={activeAnchor}
           metalFinish={metalFinish}
           cameraPreset={cameraPreset}
@@ -419,6 +445,27 @@ export default function StudioPage() {
               <button onClick={() => setTarget("lobe")}>Lobe (Stud)</button>
               <button onClick={() => setTarget("helix")}>Helix (Cuff)</button>
             </div>
+          </div>
+
+          <div>
+            <label htmlFor="jewelry-asset" style={{ fontSize: 12, color: "#94a3b8" }}>
+              Jewelry Model
+            </label>
+            <select
+              id="jewelry-asset"
+              value={selectedAsset?.id ?? ""}
+              onChange={(event) => setSelectedAssetId(event.target.value)}
+              disabled={targetAssets.length === 0}
+              style={{ width: "100%", marginTop: 6, padding: 6 }}
+            >
+              {targetAssets.length === 0 ? (
+                <option value="">No model available for this target</option>
+              ) : (
+                targetAssets.map((asset) => (
+                  <option key={asset.id} value={asset.id}>{asset.name}</option>
+                ))
+              )}
+            </select>
           </div>
 
           <div>
