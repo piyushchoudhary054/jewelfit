@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 from PIL import Image, ImageDraw, ImageFilter
 import trimesh
 
+from pipeline.landmarks.appearance_analyzer import sample_skin_color
 from pipeline.landmarks.face_mesh import FACE_OVAL_INDICES, FaceLandmarkObservation
 
 
@@ -20,33 +21,6 @@ TEXTURE_SIZE = 1024
 CLAMP_TO_EDGE = 33071
 GLB_MAGIC = b"glTF"
 JSON_CHUNK_TYPE = 0x4E4F534A
-
-
-def _sample_skin_tone(
-    image: Image.Image,
-    landmarks: NDArray[np.float64],
-) -> NDArray[np.uint8]:
-    pixels = np.asarray(image.convert("RGB"), dtype=np.uint8)
-    height, width = pixels.shape[:2]
-    radius = max(2, round(min(width, height) * 0.012))
-    samples = []
-    forehead = landmarks[10].copy()
-    forehead[1] += 0.04
-    for point in (landmarks[50], landmarks[280], landmarks[6], forehead):
-        x = int(np.clip(point[0] * width, 0, width - 1))
-        y = int(np.clip(point[1] * height, 0, height - 1))
-        patch = pixels[
-            max(0, y - radius) : min(height, y + radius + 1),
-            max(0, x - radius) : min(width, x + radius + 1),
-        ].reshape(-1, 3)
-        if len(patch):
-            luminance = patch @ np.asarray([0.2126, 0.7152, 0.0722])
-            low, high = np.quantile(luminance, [0.1, 0.9])
-            usable = patch[(luminance >= max(18.0, low)) & (luminance <= min(242.0, high))]
-            samples.append(usable if len(usable) else patch)
-    if not samples:
-        raise ValueError("Could not sample a skin tone from the detected face.")
-    return np.rint(np.median(np.concatenate(samples), axis=0)).clip(0, 255).astype(np.uint8)
 
 
 def _upright_image_uvs(
@@ -142,7 +116,7 @@ def _full_head_texture(
         for index in FACE_OVAL_INDICES
     ]
     draw.polygon(polygon, fill=255)
-    feather = np.asarray(mask.filter(ImageFilter.GaussianBlur(radius=26)), dtype=np.float32) / 255.0
+    feather = np.asarray(mask.filter(ImageFilter.GaussianBlur(radius=48)), dtype=np.float32) / 255.0
     feather = feather[:, :, None]
     texture = np.rint(photo * feather + base * (1.0 - feather)).clip(0, 255).astype(np.uint8)
     _feature_fill(texture, landmarks, skin_rgb)
@@ -156,6 +130,7 @@ def _blend_multiview_samples(
     front_uvs: NDArray[np.float64],
     observations: list[FaceLandmarkObservation],
     transforms: list[dict],
+    skin_rgb: NDArray[np.uint8],
 ) -> Image.Image:
     if len(observations) < 2 or len(transforms) != len(observations):
         return texture
@@ -200,7 +175,16 @@ def _blend_multiview_samples(
             continue
 
         with Image.open(observation.image_path) as source:
-            pixels = np.asarray(source.convert("RGB"), dtype=np.float64)
+            source_skin = sample_skin_color(
+                source,
+                np.asarray(observation.normalized_xyz, dtype=np.float64),
+            ).astype(np.float64)
+            gains = np.clip(
+                skin_rgb.astype(np.float64) / np.maximum(source_skin, 1.0),
+                0.75,
+                1.35,
+            )
+            pixels = np.asarray(source.convert("RGB"), dtype=np.float64) * gains
         height, width = pixels.shape[:2]
         x = np.clip(np.rint(uv[:, 0] * (width - 1)).astype(int), 0, width - 1)
         y = np.clip(np.rint(uv[:, 1] * (height - 1)).astype(int), 0, height - 1)
@@ -305,7 +289,7 @@ def apply_face_texture(
     skin = (
         np.asarray(skin_rgb, dtype=np.uint8)
         if skin_rgb is not None
-        else _sample_skin_tone(image, landmarks)
+        else sample_skin_color(image, landmarks)
     )
 
     image_uvs = _vertex_image_uvs(np.asarray(head_mesh.vertices), observation)
@@ -321,6 +305,7 @@ def apply_face_texture(
             image_uvs,
             observations,
             view_transforms,
+            skin,
         )
     if texture_path is not None:
         texture_path.parent.mkdir(parents=True, exist_ok=True)

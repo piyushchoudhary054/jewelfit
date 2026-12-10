@@ -102,13 +102,22 @@ def _sample_skin(
     forehead[1] += 0.055
     samples = [
         _patch(pixels, landmarks[index], radius)
-        for index in (50, 280, 6)
+        for index in (50, 280)
     ]
     samples.append(_patch(pixels, forehead, radius))
     valid = [sample for sample in samples if len(sample)]
     if not valid:
         raise ValueError("Could not sample skin pixels around the detected face.")
     return np.rint(np.median(np.concatenate(valid, axis=0), axis=0)).clip(0, 255).astype(np.uint8)
+
+
+def sample_skin_color(
+    image: Image.Image,
+    landmarks: NDArray[np.float64],
+) -> NDArray[np.uint8]:
+    pixels = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    face_height_px = abs(float(landmarks[10, 1] - landmarks[152, 1])) * pixels.shape[0]
+    return _sample_skin(pixels, landmarks, face_height_px)
 
 
 def _sample_hair_and_length(
