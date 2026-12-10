@@ -7,7 +7,7 @@ from numpy.typing import NDArray
 import trimesh
 
 
-_DARK_HAIR = [28, 24, 22]
+_DARK_HAIR = [24, 21, 20]
 
 
 def _hair_material() -> trimesh.visual.material.PBRMaterial:
@@ -15,7 +15,7 @@ def _hair_material() -> trimesh.visual.material.PBRMaterial:
         name="sculpted_hair",
         baseColorFactor=_DARK_HAIR + [255],
         metallicFactor=0.0,
-        roughnessFactor=0.58,
+        roughnessFactor=0.65,
     )
 
 

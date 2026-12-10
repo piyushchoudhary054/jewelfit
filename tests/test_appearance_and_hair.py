@@ -24,6 +24,11 @@ def _observation(image_path):
     landmarks[280, :2] = [0.63, 0.53]
     landmarks[6, :2] = [0.50, 0.45]
     landmarks[9, :2] = [0.50, 0.25]
+    landmarks[33, :2] = [0.42, 0.42]
+    landmarks[263, :2] = [0.58, 0.42]
+    landmarks[1, :2] = [0.50, 0.53]
+    landmarks[13, :2] = [0.50, 0.64]
+    landmarks[14, :2] = [0.50, 0.66]
     return FaceLandmarkObservation(
         image_path=image_path,
         points_xyz=np.column_stack(
@@ -61,6 +66,10 @@ def test_appearance_detects_face_shape_skin_tone_and_long_hair(tmp_path):
     assert profile["hair_color_rgb"] == list(dark_hair)
     assert profile["reference_image_name"] == path.name
     assert profile["photo_projection"] is not None
+    assert profile["interocular_px"] > 0
+    assert 0 < profile["interocular_to_face_width"] < 1
+    assert profile["photo_anchors_2d"]["left"]["lobe"][1] > profile["photo_anchors_2d"]["left"]["helix"][1]
+    assert profile["photo_anchors_2d"]["right"]["lobe"][1] > profile["photo_anchors_2d"]["right"]["helix"][1]
     assert set(profile["head_pose"]) == {"yaw_deg", "pitch_deg", "roll_deg"}
     assert all(np.isfinite(value) for value in profile["head_pose"].values())
     projection = np.asarray(profile["photo_projection"])

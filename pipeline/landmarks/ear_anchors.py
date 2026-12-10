@@ -52,6 +52,14 @@ def solve_ear_anchors(
         "units": "mm",
         "ears": {"left": {}, "right": {}},
     }
+    appearance_path = session_dir / "appearance.json"
+    appearance = (
+        json.loads(appearance_path.read_text(encoding="utf-8"))
+        if appearance_path.is_file()
+        else {}
+    )
+    photo_anchors = appearance.get("photo_anchors_2d")
+    projection = appearance.get("photo_projection")
 
     for side in ("left", "right"):
         side_src = canonical[side]
@@ -80,7 +88,20 @@ def solve_ear_anchors(
                 "concha": landmarks_out["concha_center"],
             },
         }
+        if isinstance(photo_anchors, dict) and isinstance(projection, list):
+            for target, landmark_name in (("lobe", "lobe_tip"), ("helix", "helix_apex")):
+                manual = (manual_overrides or {}).get(side, {}).get(landmark_name)
+                if manual is None:
+                    continue
+                x, y, z = (float(value) for value in manual["position_xyz"])
+                u = x * projection[0][0] + y * projection[1][0] + z * projection[2][0] + projection[3][0]
+                v = x * projection[0][1] + y * projection[1][1] + z * projection[2][1] + projection[3][1]
+                photo_anchors[side][target] = [
+                    round(float(np.clip(u, 0.01, 0.99)), 6),
+                    round(float(np.clip(v, 0.01, 0.99)), 6),
+                ]
 
+    solved["photo_anchors_2d"] = photo_anchors
     out_path = session_dir / "ear_anchors.json"
     out_path.write_text(json.dumps(solved, indent=2), encoding="utf-8")
     return solved

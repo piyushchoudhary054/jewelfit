@@ -21,11 +21,21 @@ import type { PhotoProjection } from "@/components/TryOnCanvas";
 
 type PhotoBounds = { left: number; top: number; width: number; height: number };
 
-function projectAnchorToPhoto(anchor: AnchorFrame, projection: PhotoProjection): [number, number] {
-  const [x, y, z] = anchor.position_xyz;
-  const u = x * projection[0][0] + y * projection[1][0] + z * projection[2][0] + projection[3][0];
-  const v = x * projection[0][1] + y * projection[1][1] + z * projection[2][1] + projection[3][1];
-  return [Math.min(0.99, Math.max(0.01, u)), Math.min(0.99, Math.max(0.01, v))];
+function unprojectPhotoAnchor(
+  uv: [number, number],
+  z: number,
+  projection: PhotoProjection
+): [number, number, number] | null {
+  const a = projection[0][0];
+  const b = projection[0][1];
+  const c = projection[1][0];
+  const d = projection[1][1];
+  const determinant = a * d - b * c;
+  if (!Number.isFinite(determinant) || Math.abs(determinant) < 1e-10) return null;
+
+  const du = uv[0] - z * projection[2][0] - projection[3][0];
+  const dv = uv[1] - z * projection[2][1] - projection[3][1];
+  return [(du * d - c * dv) / determinant, (a * dv - b * du) / determinant, z];
 }
 
 async function waitForReconstruction(
@@ -50,6 +60,7 @@ export default function StudioPage() {
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordingChunksRef = useRef<Blob[]>([]);
   const photoStageRef = useRef<HTMLDivElement | null>(null);
+  const photoDragRef = useRef<{ pointerId: number; key: string; uv: [number, number] } | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [headGlbUrl, setHeadGlbUrl] = useState<string | null>(null);
   const [anchors, setAnchors] = useState<EarAnchorsResponse | null>(null);
@@ -75,7 +86,7 @@ export default function StudioPage() {
   const [photoSize, setPhotoSize] = useState<{ width: number; height: number } | null>(null);
   const [photoBounds, setPhotoBounds] = useState<PhotoBounds | null>(null);
   const [comparisonPosition, setComparisonPosition] = useState(50);
-  const [photoAdjustMode, setPhotoAdjustMode] = useState(false);
+  const [photoAnchorOverride, setPhotoAnchorOverride] = useState<{ key: string; uv: [number, number] } | null>(null);
   const [modelExpanded, setModelExpanded] = useState(false);
 
   useEffect(() => {
@@ -210,7 +221,9 @@ export default function StudioPage() {
     setAnchors(null);
     setAppearance(null);
     setPhotoSize(null);
-    setPhotoAdjustMode(false);
+    setPickLandmarkMode(false);
+    setPhotoAnchorOverride(null);
+    photoDragRef.current = null;
   };
 
   const capturePhoto = () => {
@@ -304,6 +317,7 @@ export default function StudioPage() {
       setSourceMedia(null);
       const session = await createAndRunSyntheticSession();
       setSessionId(session.id);
+      setPickLandmarkMode(false);
       setHeadGlbUrl(`${API_BASE}/storage/runs/${session.id}/reconstructed.glb`);
       setAnchors(await getSessionAnchors(session.id));
       setAppearance(await getSessionAppearance(session.id));
@@ -334,6 +348,7 @@ export default function StudioPage() {
           `Reconstruction ${currentJob.stage} (${currentJob.progress_pct}%).`
         );
       });
+      setPickLandmarkMode(false);
       setHeadGlbUrl(`${API_BASE}/storage/runs/${session.id}/reconstructed.glb`);
       setAnchors(await getSessionAnchors(session.id));
       let profile = await getSessionAppearance(session.id);
@@ -370,38 +385,63 @@ export default function StudioPage() {
       }
       setAnchors(await res.json());
       setPickLandmarkMode(false);
-      setPhotoAdjustMode(false);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not update the ear anchor.");
     }
   };
 
-  const handlePhotoStageClick = (event: React.MouseEvent<HTMLDivElement>) => {
-    if (!photoAdjustMode || !photoBounds || !appearance?.photo_projection || !activeAnchor) return;
+  const photoUvFromPointer = (
+    event: React.PointerEvent<HTMLDivElement>,
+    clampToImage: boolean
+  ): [number, number] | null => {
+    if (!photoBounds || !photoStageRef.current) return null;
     const stage = photoStageRef.current;
-    if (!stage) return;
     const bounds = stage.getBoundingClientRect();
     const imageX = event.clientX - bounds.left - photoBounds.left;
     const imageY = event.clientY - bounds.top - photoBounds.top;
-    if (imageX < 0 || imageY < 0 || imageX > photoBounds.width || imageY > photoBounds.height) return;
+    if (!clampToImage && (imageX < 0 || imageY < 0 || imageX > photoBounds.width || imageY > photoBounds.height)) {
+      return null;
+    }
+    return [
+      Math.min(0.99, Math.max(0.01, imageX / photoBounds.width)),
+      Math.min(0.99, Math.max(0.01, imageY / photoBounds.height)),
+    ];
+  };
 
-    const [u, v] = [imageX / photoBounds.width, imageY / photoBounds.height];
-    const projection = appearance.photo_projection;
-    const z = activeAnchor.position_xyz[2];
-    const a = projection[0][0];
-    const b = projection[0][1];
-    const c = projection[1][0];
-    const d = projection[1][1];
-    const det = a * d - b * c;
-    if (Math.abs(det) < 1e-10) {
-      setErrorMessage("This photo does not provide a stable 2D-to-3D anchor projection.");
+  const handlePhotoPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!photoUrl || !activeAnchor || event.button !== 0) return;
+    if (event.target instanceof Element && event.target.closest("[data-photo-placement-block]")) return;
+    const uv = photoUvFromPointer(event, false);
+    if (!uv) return;
+    const key = `${earSide}:${target}`;
+    photoDragRef.current = { pointerId: event.pointerId, key, uv };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setPhotoAnchorOverride({ key, uv });
+    setErrorMessage("");
+  };
+
+  const handlePhotoPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = photoDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const uv = photoUvFromPointer(event, true);
+    if (!uv) return;
+    drag.uv = uv;
+    setPhotoAnchorOverride({ key: drag.key, uv });
+  };
+
+  const handlePhotoPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = photoDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const uv = photoUvFromPointer(event, true) ?? drag.uv;
+    photoDragRef.current = null;
+    setPhotoAnchorOverride({ key: drag.key, uv });
+    if (!appearance?.photo_projection || !activeAnchor) return;
+    const xyz = unprojectPhotoAnchor(uv, activeAnchor.position_xyz[2], appearance.photo_projection);
+    if (!xyz) {
+      setErrorMessage("Photo anchor moved locally, but its 3D projection is not stable enough to save.");
       return;
     }
-    const du = u - z * projection[2][0] - projection[3][0];
-    const dv = v - z * projection[2][1] - projection[3][1];
-    const x = (du * d - c * dv) / det;
-    const y = (a * dv - b * du) / det;
-    void handlePickPoint([x, y, z]);
+    void handlePickPoint(xyz);
   };
 
   const handleTargetChange = (nextTarget: "lobe" | "helix") => {
@@ -424,9 +464,16 @@ export default function StudioPage() {
   };
 
   const activeAnchor = anchors?.ears?.[earSide]?.targets?.[target] ?? null;
-  const photoProjection = appearance?.photo_projection ?? null;
-  const photoAnchor = activeAnchor && photoProjection
-    ? projectAnchorToPhoto(activeAnchor, photoProjection)
+  const photoAnchorKey = `${earSide}:${target}`;
+  const photoAnchor = photoAnchorOverride?.key === photoAnchorKey
+    ? photoAnchorOverride.uv
+    : anchors?.photo_anchors_2d?.[earSide]?.[target]
+      ?? appearance?.photo_anchors_2d?.[earSide]?.[target]
+      ?? null;
+  const photoScalePxPerMm = appearance?.interocular_px
+    && appearance.reference_image_size?.width
+    && photoBounds
+    ? appearance.interocular_px / 63 * photoBounds.width / appearance.reference_image_size.width
     : null;
   const selectedAsset = jewelryAssets.find((asset) => asset.id === selectedAssetId) ?? null;
   const jewelryGlbUrl = selectedAsset
@@ -491,17 +538,21 @@ export default function StudioPage() {
       >
         <div
           ref={photoStageRef}
-          onClick={handlePhotoStageClick}
+          onPointerDown={handlePhotoPointerDown}
+          onPointerMove={handlePhotoPointerMove}
+          onPointerUp={handlePhotoPointerUp}
+          onPointerCancel={handlePhotoPointerUp}
           style={{
             position: "relative",
             width: "100%",
-            height: "min(68vh, 720px)",
-            minHeight: 390,
+            height: "min(52vh, 500px)",
+            minHeight: 310,
             overflow: "hidden",
             borderRadius: 16,
             border: "1px solid #2d323d",
             background: "radial-gradient(ellipse at 50% 42%, #262932 0%, #11141a 72%)",
-            cursor: photoAdjustMode ? "crosshair" : "default",
+            cursor: photoUrl && activeAnchor ? "crosshair" : "default",
+            touchAction: photoUrl && activeAnchor ? "none" : "auto",
           }}
         >
           {photoUrl && (
@@ -540,7 +591,7 @@ export default function StudioPage() {
                   jewelryGlbUrl={jewelryGlbUrl}
                   anchor={activeAnchor}
                   photoAnchor={photoAnchor}
-                  photoProjection={photoProjection}
+                  photoScalePxPerMm={photoScalePxPerMm}
                   headPose={appearance?.head_pose}
                   metalFinish={metalFinish}
                   cameraPreset={cameraPreset}
@@ -554,8 +605,8 @@ export default function StudioPage() {
           )}
           {photoUrl && (
             <>
-              <span style={{ position: "absolute", left: 16, top: 16, zIndex: 3, padding: "6px 10px", borderRadius: 20, background: "rgba(7,9,12,.72)", fontSize: 12, fontWeight: 700 }}>BEFORE</span>
-              <span style={{ position: "absolute", right: 16, top: 16, zIndex: 3, padding: "6px 10px", borderRadius: 20, background: "rgba(245,201,107,.92)", color: "#171717", fontSize: 12, fontWeight: 700 }}>AFTER</span>
+              <span style={{ position: "absolute", left: 16, top: 16, zIndex: 3, padding: "6px 10px", borderRadius: 20, background: "rgba(7,9,12,.72)", fontSize: 12, fontWeight: 700, pointerEvents: "none" }}>BEFORE</span>
+              <span style={{ position: "absolute", right: 16, top: 16, zIndex: 3, padding: "6px 10px", borderRadius: 20, background: "rgba(245,201,107,.92)", color: "#171717", fontSize: 12, fontWeight: 700, pointerEvents: "none" }}>AFTER</span>
               <div
                 aria-hidden="true"
                 style={{
@@ -591,12 +642,16 @@ export default function StudioPage() {
         )}
 
         {headGlbUrl && (
-          <section aria-label="3D Model picture in picture" style={photoModelCard}>
+          <section
+            aria-label="3D Model picture in picture"
+            data-photo-placement-block
+            style={photoModelCard}
+          >
             <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "2px 2px 8px" }}>
               <strong style={{ fontSize: 13 }}>3D Model</strong>
               <div style={{ display: "flex", gap: 6 }}>
                 <button type="button" onClick={() => setPickLandmarkMode((value) => !value)} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
-                  {pickLandmarkMode ? "Picking..." : "3D Anchor"}
+                  {pickLandmarkMode ? "Cancel 3D pick" : "3D Anchor"}
                 </button>
                 <button type="button" onClick={() => setModelExpanded((value) => !value)} aria-label={modelExpanded ? "Exit fullscreen 3D model" : "Expand 3D model"} style={{ ...controlButton, padding: "5px 9px" }}>
                   {modelExpanded ? "×" : "⛶"}
@@ -620,6 +675,67 @@ export default function StudioPage() {
             </div>
           </section>
         )}
+      </section>
+
+      {photoUrl && (
+        <p style={{ margin: "-9px 4px 12px", color: "#aab2bf", fontSize: 12 }}>
+          Click or drag on the photo to place the selected jewelry.
+        </p>
+      )}
+
+      <section aria-label="Jewelry and metal selection" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: 12, alignItems: "center", margin: "0 0 16px" }}>
+        <div style={{ display: "flex", gap: 9, overflowX: "auto", padding: "2px 0 8px" }}>
+          {jewelryAssets.map((asset) => {
+            const selected = asset.id === selectedAssetId;
+            return (
+              <button
+                key={asset.id}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => {
+                  setSelectedAssetId(asset.id);
+                  setTarget(asset.anchor_target);
+                }}
+                style={{
+                  ...controlButton,
+                  flex: "0 0 auto",
+                  minWidth: 132,
+                  padding: "8px 10px",
+                  borderColor: selected ? "#f5c96b" : "#343943",
+                  background: selected ? "#2a261c" : "#151820",
+                  textAlign: "left",
+                }}
+              >
+                <span style={{ display: "block", fontSize: 12, fontWeight: 700 }}>{asset.name}</span>
+                <span style={{ display: "block", marginTop: 3, color: "#9aa4b2", fontSize: 10 }}>{asset.anchor_target === "helix" ? "Helix cuff" : "Lobe jewelry"}</span>
+              </button>
+            );
+          })}
+          {jewelryAssets.length === 0 && <span style={{ color: "#9aa4b2", fontSize: 13 }}>Loading jewelry designs…</span>}
+        </div>
+        <div aria-label="Metal finish" style={{ display: "flex", flexWrap: "nowrap", justifyContent: "flex-end", gap: 5 }}>
+          {([
+            ["yellow_gold", "18k Yellow Gold"],
+            ["white_gold", "White Gold"],
+            ["rose_gold", "18k Rose Gold"],
+          ] as const).map(([finish, label]) => (
+            <button
+              key={finish}
+              type="button"
+              aria-pressed={metalFinish === finish}
+              onClick={() => setMetalFinish(finish)}
+              style={{
+                ...controlButton,
+                padding: "7px 8px",
+                whiteSpace: "nowrap",
+                fontSize: 10,
+                borderColor: metalFinish === finish ? "#f5c96b" : "#343943",
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </section>
 
       <section aria-label="Upload or capture a face photo" style={{ padding: 14, marginBottom: 16, border: "1px solid #2d323d", borderRadius: 14, background: "#151820" }}>
@@ -701,62 +817,6 @@ export default function StudioPage() {
         <div style={{ display: "flex", gap: 6, marginLeft: "auto" }}>
           <button type="button" aria-pressed={earSide === "left"} onClick={() => { setEarSide("left"); setCameraPreset("left_ear"); }} style={controlButton}>Left Ear</button>
           <button type="button" aria-pressed={earSide === "right"} onClick={() => { setEarSide("right"); setCameraPreset("right_ear"); }} style={controlButton}>Right Ear</button>
-          <button type="button" aria-pressed={photoAdjustMode} onClick={() => setPhotoAdjustMode((value) => !value)} disabled={!photoUrl || !activeAnchor || !photoProjection} style={{ ...controlButton, borderColor: photoAdjustMode ? "#f5c96b" : "#343943" }}>
-            {photoAdjustMode ? "Click photo to place" : "Adjust on photo"}
-          </button>
-        </div>
-      </section>
-
-      <section aria-label="Jewelry and metal selection" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: 12, alignItems: "center", marginBottom: 22 }}>
-        <div style={{ display: "flex", gap: 9, overflowX: "auto", padding: "2px 0 8px" }}>
-          {jewelryAssets.map((asset) => {
-            const selected = asset.id === selectedAssetId;
-            return (
-              <button
-                key={asset.id}
-                type="button"
-                aria-pressed={selected}
-                onClick={() => {
-                  setSelectedAssetId(asset.id);
-                  setTarget(asset.anchor_target);
-                }}
-                style={{
-                  ...controlButton,
-                  flex: "0 0 auto",
-                  minWidth: 145,
-                  borderColor: selected ? "#f5c96b" : "#343943",
-                  background: selected ? "#2a261c" : "#151820",
-                  textAlign: "left",
-                }}
-              >
-                <span style={{ display: "block", fontSize: 13, fontWeight: 700 }}>{asset.name}</span>
-                <span style={{ display: "block", marginTop: 3, color: "#9aa4b2", fontSize: 11 }}>{asset.anchor_target === "helix" ? "Helix cuff" : "Lobe jewelry"}</span>
-              </button>
-            );
-          })}
-          {jewelryAssets.length === 0 && <span style={{ color: "#9aa4b2", fontSize: 13 }}>Loading jewelry designs…</span>}
-        </div>
-        <div aria-label="Metal finish" style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 6 }}>
-          {([
-            ["yellow_gold", "18k Yellow Gold"],
-            ["white_gold", "White Gold"],
-            ["rose_gold", "18k Rose Gold"],
-          ] as const).map(([finish, label]) => (
-            <button
-              key={finish}
-              type="button"
-              aria-pressed={metalFinish === finish}
-              onClick={() => setMetalFinish(finish)}
-              style={{
-                ...controlButton,
-                padding: "8px 10px",
-                fontSize: 11,
-                borderColor: metalFinish === finish ? "#f5c96b" : "#343943",
-              }}
-            >
-              {label}
-            </button>
-          ))}
         </div>
       </section>
     </main>

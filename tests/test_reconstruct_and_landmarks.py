@@ -188,11 +188,26 @@ def test_neural_fallback_uses_detected_face_landmarks(tmp_path, monkeypatch):
     assert "mediapipe_face" not in loaded.geometry
     assert loaded.geometry["head_skin"].visual.material.baseColorTexture is None
     assert loaded.geometry["head_skin"].visual.material.roughnessFactor == 0.65
-    assert list(loaded.geometry["hair_mesh"].visual.material.baseColorFactor[:3]) == [28, 24, 22]
+    assert list(loaded.geometry["hair_mesh"].visual.material.baseColorFactor[:3]) == [24, 21, 20]
     assert not (tmp_path / "face_texture.png").exists()
     appearance = json.loads((tmp_path / "appearance.json").read_text(encoding="utf-8"))
     assert appearance["reference_image_name"] == image_path.name
     assert len(appearance["photo_projection"]) == 4
+    assert set(appearance["photo_anchors_2d"]) == {"left", "right"}
+    assert appearance["photo_anchors_2d"]["left"]["lobe"][1] > appearance["photo_anchors_2d"]["left"]["helix"][1]
+    solved_anchors = solve_ear_anchors(tmp_path)
+    assert solved_anchors["photo_anchors_2d"] == appearance["photo_anchors_2d"]
+    manual_position = [-75.0, -40.0, 0.0]
+    manually_solved = solve_ear_anchors(
+        tmp_path,
+        manual_overrides={"left": {"lobe_tip": {"position_xyz": manual_position}}},
+    )
+    projection = np.asarray(appearance["photo_projection"])
+    expected_uv = np.array([manual_position + [1.0]]) @ projection
+    assert np.allclose(
+        manually_solved["photo_anchors_2d"]["left"]["lobe"],
+        np.clip(expected_uv[0], 0.01, 0.99),
+    )
     exported = Path(result.mesh_glb_path).read_bytes()
     json_length, _ = struct.unpack_from("<II", exported, 12)
     gltf = json.loads(exported[20 : 20 + json_length].decode("utf-8").rstrip(" \0"))

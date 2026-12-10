@@ -9,6 +9,7 @@ export interface AnchorFrame {
 export interface EarAnchorsResponse {
   template_used: string;
   units: string;
+  photo_anchors_2d?: Record<"left" | "right", Record<"lobe" | "helix", [number, number]>> | null;
   ears: {
     left: { landmarks: Record<string, AnchorFrame>; targets: Record<string, AnchorFrame> };
     right: { landmarks: Record<string, AnchorFrame>; targets: Record<string, AnchorFrame> };
@@ -57,6 +58,11 @@ export interface AppearanceProfile {
     [number, number],
     [number, number],
   ] | null;
+  photo_anchors_2d?: Record<"left" | "right", Record<"lobe" | "helix", [number, number]>> | null;
+  interocular_px?: number | null;
+  face_width_px?: number | null;
+  interocular_to_face_width?: number | null;
+  reference_image_size?: { width: number; height: number } | null;
   reference_image_name: string | null;
 }
 

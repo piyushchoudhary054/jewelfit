@@ -156,7 +156,8 @@ def test_gnm_builds_short_and_ear_clear_long_hair():
 
     assert len(short.faces) > 100
     assert len(long.faces) > len(short.faces)
-    assert list(long.visual.material.baseColorFactor[:3]) == [28, 24, 22]
+    assert list(long.visual.material.baseColorFactor[:3]) == [24, 21, 20]
+    assert long.visual.material.roughnessFactor == 0.65
     assert np.max(cKDTree(head.vertices).query(long.vertices)[0]) < 0.5
     centers = long.triangles_center
     ear_front = centers[

@@ -33,6 +33,11 @@ def default_appearance() -> dict:
         "applied_hair_length": "short",
         "head_pose": {"yaw_deg": 0.0, "pitch_deg": 0.0, "roll_deg": 0.0},
         "photo_projection": None,
+        "photo_anchors_2d": None,
+        "interocular_px": None,
+        "face_width_px": None,
+        "interocular_to_face_width": None,
+        "reference_image_size": None,
         "reference_image_name": None,
     }
 
@@ -188,18 +193,66 @@ def _photo_alignment(observation: FaceLandmarkObservation) -> tuple[dict, list[l
     return pose, np.round(projection, 8).tolist()
 
 
+def _photo_anchors_2d(
+    landmarks: NDArray[np.float64],
+    image_width: int,
+    image_height: int,
+    head_pose: dict[str, float],
+) -> dict[str, dict[str, list[float]]]:
+    face_width_px = max(abs(float(landmarks[234, 0] - landmarks[454, 0])) * image_width, 1.0)
+    face_height_px = max(abs(float(landmarks[10, 1] - landmarks[152, 1])) * image_height, 1.0)
+    yaw_radians = np.deg2rad(abs(head_pose["yaw_deg"]))
+    pitch_radians = np.deg2rad(abs(head_pose["pitch_deg"]))
+    yaw_scale = max(0.65, float(np.cos(yaw_radians)))
+    pitch_scale = max(0.75, float(np.cos(pitch_radians)))
+    screen_roll = -float(np.deg2rad(head_pose["roll_deg"]))
+    cos_roll, sin_roll = np.cos(screen_roll), np.sin(screen_roll)
+    anchors: dict[str, dict[str, list[float]]] = {}
+
+    for side, index, outward_sign in (("left", 234, -1.0), ("right", 454, 1.0)):
+        center_x = float(landmarks[index, 0]) * image_width
+        center_y = float(landmarks[index, 1]) * image_height
+        side_anchors: dict[str, list[float]] = {}
+        for target, outward_ratio, downward_ratio in (
+            ("helix", 0.12, 0.0),
+            ("lobe", 0.14, 0.18),
+        ):
+            dx = outward_sign * face_width_px * outward_ratio * yaw_scale
+            dy = face_height_px * downward_ratio * pitch_scale
+            rotated_x = dx * cos_roll - dy * sin_roll
+            rotated_y = dx * sin_roll + dy * cos_roll
+            u = (center_x + rotated_x) / image_width
+            v = (center_y + rotated_y) / image_height
+            side_anchors[target] = [
+                round(float(np.clip(u, 0.01, 0.99)), 6),
+                round(float(np.clip(v, 0.01, 0.99)), 6),
+            ]
+        anchors[side] = side_anchors
+    return anchors
+
+
 def analyze_appearance(observation: FaceLandmarkObservation) -> dict:
     landmarks = np.asarray(observation.normalized_xyz, dtype=np.float64)
     if landmarks.shape != (478, 3) or not np.isfinite(landmarks).all():
         raise ValueError("Appearance analysis requires 478 finite MediaPipe landmarks.")
     with Image.open(observation.image_path) as image:
         pixels = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    image_height, image_width = pixels.shape[:2]
     face_type, ratios = _face_type(landmarks)
-    face_height_px = abs(float(landmarks[10, 1] - landmarks[152, 1])) * pixels.shape[0]
+    face_height_px = abs(float(landmarks[10, 1] - landmarks[152, 1])) * image_height
     skin_rgb = _sample_skin(pixels, landmarks, face_height_px)
     hair_rgb, hair_length = _sample_hair_and_length(pixels, landmarks, skin_rgb)
     skin = skin_rgb.astype(int).tolist()
     head_pose, photo_projection = _photo_alignment(observation)
+    interocular_px = float(
+        np.linalg.norm(
+            (landmarks[33, :2] - landmarks[263, :2])
+            * np.asarray([image_width, image_height], dtype=np.float64)
+        )
+    )
+    face_width_px = abs(float(landmarks[234, 0] - landmarks[454, 0])) * image_width
+    if interocular_px <= 1e-6 or face_width_px <= 1e-6:
+        raise ValueError("Photo overlay scale requires measurable eye and face widths.")
     return {
         "face_type": face_type,
         "face_ratios": ratios,
@@ -212,6 +265,13 @@ def analyze_appearance(observation: FaceLandmarkObservation) -> dict:
         "applied_hair_length": hair_length,
         "head_pose": head_pose,
         "photo_projection": photo_projection,
+        "photo_anchors_2d": _photo_anchors_2d(
+            landmarks, image_width, image_height, head_pose
+        ),
+        "interocular_px": round(interocular_px, 4),
+        "face_width_px": round(face_width_px, 4),
+        "interocular_to_face_width": round(interocular_px / face_width_px, 6),
+        "reference_image_size": {"width": image_width, "height": image_height},
         "reference_image_name": observation.image_path.name,
     }
 

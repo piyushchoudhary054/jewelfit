@@ -24,7 +24,7 @@ interface TryOnCanvasProps {
   jewelryGlbUrl: string | null;
   anchor: AnchorFrame | null;
   photoAnchor?: [number, number] | null;
-  photoProjection?: PhotoProjection | null;
+  photoScalePxPerMm?: number | null;
   headPose?: HeadPose | null;
   metalFinish: MetalFinish;
   cameraPreset: CameraPreset;
@@ -61,7 +61,7 @@ export default function TryOnCanvas({
   jewelryGlbUrl,
   anchor,
   photoAnchor = null,
-  photoProjection = null,
+  photoScalePxPerMm = null,
   headPose = null,
   metalFinish,
   cameraPreset,
@@ -201,7 +201,7 @@ export default function TryOnCanvas({
               material.envMapIntensity = 0.12;
               if (!material.map) material.color.multiplyScalar(0.6);
             } else if (child.name === "hair_mesh") {
-              material.roughness = 0.58;
+              material.roughness = 0.65;
               material.metalness = 0.0;
               material.envMapIntensity = 0.18;
             } else if (child.name === "eyeballs") {
@@ -288,11 +288,9 @@ export default function TryOnCanvas({
       const [u, v] = photoAnchor ?? [0.5, 0.5];
       const width = Math.max(container.clientWidth, 1);
       const height = Math.max(container.clientHeight, 1);
-      const projection = photoProjection;
-      const scaleFromImage = projection
-        ? Math.hypot(projection[0][0] * width, projection[0][1] * height)
+      const scale = Number.isFinite(photoScalePxPerMm)
+        ? Math.min(12, Math.max(0.5, photoScalePxPerMm ?? 1))
         : 1;
-      const scale = Number.isFinite(scaleFromImage) ? Math.min(20, Math.max(0.1, scaleFromImage)) : 1;
       group.scale.setScalar(scale);
       group.position.set((u - 0.5) * width, (0.5 - v) * height, 20 + offsetMm[2]);
       const pose = new THREE.Quaternion().setFromEuler(new THREE.Euler(
@@ -307,7 +305,7 @@ export default function TryOnCanvas({
       group.position.set(px + offsetMm[0], py + offsetMm[1], pz + offsetMm[2]);
       group.quaternion.copy(anchorRotation);
     }
-  }, [anchor, offsetMm, viewMode, photoAnchor, photoProjection, headPose]);
+  }, [anchor, offsetMm, viewMode, photoAnchor, photoScalePxPerMm, headPose]);
 
   // Camera Presets
   useEffect(() => {
