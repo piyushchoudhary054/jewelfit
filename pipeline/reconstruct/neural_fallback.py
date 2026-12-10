@@ -12,6 +12,8 @@ from pathlib import Path
 import time
 
 from PIL import Image
+import numpy as np
+import trimesh
 
 from pipeline.reconstruct.base import ReconstructionBackend, ReconstructionResult
 from pipeline.landmarks.face_mesh import FaceLandmarkObservation, detect_face_observation
@@ -20,12 +22,12 @@ from pipeline.landmarks.appearance_analyzer import (
     default_appearance,
     save_appearance,
 )
-from pipeline.reconstruct.face_texture import (
-    apply_skin_material,
-    clamp_glb_texture_wrapping,
-)
+from pipeline.reconstruct.face_texture import apply_skin_material
 from pipeline.templates.hair_builder import build_hair_mesh
 from pipeline.templates.flame_adapter import get_active_template
+
+
+_STUDIO_CLAY = [166, 171, 179]
 
 
 class NeuralFallbackBackend(ReconstructionBackend):
@@ -110,13 +112,34 @@ class NeuralFallbackBackend(ReconstructionBackend):
         hair_mesh = build_hair_mesh(
             mesh,
             appearance["hair_length"],
+            brow_top_y=(
+                float(
+                    np.max(
+                        face_observation.points_xyz[
+                            [70, 63, 105, 66, 107, 336, 296, 334, 293, 300],
+                            1,
+                        ]
+                    )
+                )
+                if face_observation is not None
+                else None
+            ),
         )
+        clay_material = trimesh.visual.material.PBRMaterial(
+            name="studio_clay",
+            baseColorFactor=_STUDIO_CLAY + [255],
+            metallicFactor=0.06,
+            roughnessFactor=0.52,
+        )
+        for geometry in scene.geometry.values():
+            geometry.visual = trimesh.visual.TextureVisuals(
+                material=clay_material
+            )
+        hair_mesh.visual = trimesh.visual.TextureVisuals(material=clay_material)
         scene.add_geometry(hair_mesh, node_name="hair_mesh", geom_name="hair_mesh")
 
         out_glb = session_dir / "reconstructed.glb"
         scene.export(out_glb)
-        if face_observation is not None:
-            clamp_glb_texture_wrapping(out_glb)
 
         point_count = sum(len(geometry.vertices) for geometry in scene.geometry.values())
         elapsed = round(time.perf_counter() - t0, 3)

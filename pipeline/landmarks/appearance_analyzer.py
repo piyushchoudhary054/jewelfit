@@ -32,8 +32,10 @@ def default_appearance() -> dict:
         "hairstyle_selection": "auto",
         "applied_hair_length": "short",
         "head_pose": {"yaw_deg": 0.0, "pitch_deg": 0.0, "roll_deg": 0.0},
+        "visible_ear": "both",
         "photo_projection": None,
         "photo_anchors_2d": None,
+        "face_width_norm": None,
         "interocular_px": None,
         "face_width_px": None,
         "interocular_to_face_width": None,
@@ -209,13 +211,17 @@ def _photo_anchors_2d(
     cos_roll, sin_roll = np.cos(screen_roll), np.sin(screen_roll)
     anchors: dict[str, dict[str, list[float]]] = {}
 
-    for side, index, outward_sign in (("left", 234, -1.0), ("right", 454, 1.0)):
-        center_x = float(landmarks[index, 0]) * image_width
-        center_y = float(landmarks[index, 1]) * image_height
+    for side, indices, outward_sign in (
+        ("left", (234, 132, 177), -1.0),
+        ("right", (454, 361, 401), 1.0),
+    ):
+        origin = np.median(landmarks[list(indices), :2], axis=0)
+        center_x = float(origin[0]) * image_width
+        center_y = float(origin[1]) * image_height
         side_anchors: dict[str, list[float]] = {}
         for target, outward_ratio, downward_ratio in (
-            ("helix", 0.12, 0.0),
-            ("lobe", 0.14, 0.18),
+            ("helix", 0.08, 0.02),
+            ("lobe", 0.12, 0.2),
         ):
             dx = outward_sign * face_width_px * outward_ratio * yaw_scale
             dy = face_height_px * downward_ratio * pitch_scale
@@ -264,12 +270,18 @@ def analyze_appearance(observation: FaceLandmarkObservation) -> dict:
         "hairstyle_selection": "auto",
         "applied_hair_length": hair_length,
         "head_pose": head_pose,
+        "visible_ear": (
+            "right" if head_pose["yaw_deg"] < -4.0
+            else "left" if head_pose["yaw_deg"] > 4.0
+            else "both"
+        ),
         "photo_projection": photo_projection,
         "photo_anchors_2d": _photo_anchors_2d(
             landmarks, image_width, image_height, head_pose
         ),
         "interocular_px": round(interocular_px, 4),
         "face_width_px": round(face_width_px, 4),
+        "face_width_norm": round(face_width_px / image_width, 6),
         "interocular_to_face_width": round(interocular_px / face_width_px, 6),
         "reference_image_size": {"width": image_width, "height": image_height},
         "reference_image_name": observation.image_path.name,

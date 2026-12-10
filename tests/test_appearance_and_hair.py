@@ -18,6 +18,10 @@ def _observation(image_path):
     landmarks[356, :2] = [0.73, 0.30]
     landmarks[234, :2] = [0.25, 0.49]
     landmarks[454, :2] = [0.75, 0.49]
+    landmarks[132, :2] = [0.27, 0.50]
+    landmarks[177, :2] = [0.29, 0.55]
+    landmarks[361, :2] = [0.73, 0.50]
+    landmarks[401, :2] = [0.71, 0.55]
     landmarks[172, :2] = [0.34, 0.68]
     landmarks[397, :2] = [0.66, 0.68]
     landmarks[50, :2] = [0.37, 0.53]
@@ -68,6 +72,8 @@ def test_appearance_detects_face_shape_skin_tone_and_long_hair(tmp_path):
     assert profile["photo_projection"] is not None
     assert profile["interocular_px"] > 0
     assert 0 < profile["interocular_to_face_width"] < 1
+    assert profile["face_width_norm"] == pytest.approx(0.5)
+    assert profile["visible_ear"] == "both"
     assert profile["photo_anchors_2d"]["left"]["lobe"][1] > profile["photo_anchors_2d"]["left"]["helix"][1]
     assert profile["photo_anchors_2d"]["right"]["lobe"][1] > profile["photo_anchors_2d"]["right"]["helix"][1]
     assert set(profile["head_pose"]) == {"yaw_deg", "pitch_deg", "roll_deg"}
@@ -75,6 +81,31 @@ def test_appearance_detects_face_shape_skin_tone_and_long_hair(tmp_path):
     projection = np.asarray(profile["photo_projection"])
     points = np.column_stack((observation.points_xyz, np.ones(478)))
     assert np.allclose(points[[10, 152, 234, 454]] @ projection, observation.normalized_xyz[[10, 152, 234, 454], :2])
+
+
+@pytest.mark.parametrize(
+    ("nose_x", "visible_ear"),
+    [(0.53, "left"), (0.47, "right")],
+)
+def test_appearance_detects_more_visible_ear_from_yaw(tmp_path, nose_x, visible_ear):
+    image_path = tmp_path / f"yaw-{nose_x}.png"
+    Image.new("RGB", (512, 512), (180, 150, 130)).save(image_path)
+    observation = _observation(image_path)
+    landmarks = observation.normalized_xyz.copy()
+    landmarks[1, 0] = nose_x
+    yawed = FaceLandmarkObservation(
+        image_path=observation.image_path,
+        points_xyz=observation.points_xyz,
+        normalized_xyz=landmarks,
+        triangles=observation.triangles,
+        eye_center_px=observation.eye_center_px,
+        pixels_per_mm_x=observation.pixels_per_mm_x,
+        pixels_per_mm_y=observation.pixels_per_mm_y,
+    )
+
+    profile = analyze_appearance(yawed)
+
+    assert profile["visible_ear"] == visible_ear
 
 
 @pytest.mark.parametrize(

@@ -52,6 +52,7 @@ export interface AppearanceProfile {
   hairstyle_selection: "auto" | "short" | "long";
   applied_hair_length: "short" | "long";
   head_pose: { yaw_deg: number; pitch_deg: number; roll_deg: number };
+  visible_ear?: "left" | "right" | "both";
   photo_projection: [
     [number, number],
     [number, number],
@@ -62,6 +63,7 @@ export interface AppearanceProfile {
   interocular_px?: number | null;
   face_width_px?: number | null;
   interocular_to_face_width?: number | null;
+  face_width_norm?: number | null;
   reference_image_size?: { width: number; height: number } | null;
   reference_image_name: string | null;
 }

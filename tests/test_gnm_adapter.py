@@ -106,6 +106,9 @@ def test_gnm_head_fits_mediapipe_landmarks_as_one_skin_surface():
     assert np.isfinite(mesh.vertices).all()
     assert mesh.bounds[0, 0] < 0.0 < mesh.bounds[1, 0]
     assert np.all(np.ptp(mesh.vertices, axis=0) > 200.0)
+    assert np.isfinite(template._last_transform[0]).all()
+    assert np.any(np.abs(template._last_transform[0][:40]) > 1e-4)
+    assert np.all(template._last_transform[0][40:] == 0.0)
 
 
 @pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
@@ -156,9 +159,13 @@ def test_gnm_builds_short_and_ear_clear_long_hair():
 
     assert len(short.faces) > 100
     assert len(long.faces) > len(short.faces)
-    assert list(long.visual.material.baseColorFactor[:3]) == [24, 21, 20]
-    assert long.visual.material.roughnessFactor == 0.65
-    assert np.max(cKDTree(head.vertices).query(long.vertices)[0]) < 0.5
+    assert list(long.visual.material.baseColorFactor[:3]) == [166, 171, 179]
+    assert long.visual.material.roughnessFactor == 0.52
+    assert long.visual.material.metallicFactor == 0.06
+    hair_surface_distances = cKDTree(head.vertices).query(long.vertices)[0]
+    assert hair_surface_distances.min() < 0.2
+    assert 2.0 < hair_surface_distances.max() < 3.2
+    assert long.is_watertight
     centers = long.triangles_center
     ear_front = centers[
         (np.abs(centers[:, 0]) > 56)

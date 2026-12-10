@@ -2,6 +2,8 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import TryOnCanvas, { CameraPreset, MetalFinish } from "@/components/TryOnCanvas";
+import PhotoJewelryOverlay from "@/components/PhotoJewelryOverlay";
+import JewelryThumbnail from "@/components/JewelryThumbnail";
 import {
   API_BASE,
   AppearanceProfile,
@@ -56,11 +58,13 @@ async function waitForReconstruction(
 
 export default function StudioPage() {
   const captureVideoRef = useRef<HTMLVideoElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const captureStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordingChunksRef = useRef<Blob[]>([]);
   const photoStageRef = useRef<HTMLDivElement | null>(null);
   const photoDragRef = useRef<{ pointerId: number; key: string; uv: [number, number] } | null>(null);
+  const jewelryCarouselRef = useRef<HTMLDivElement | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [headGlbUrl, setHeadGlbUrl] = useState<string | null>(null);
   const [anchors, setAnchors] = useState<EarAnchorsResponse | null>(null);
@@ -71,7 +75,7 @@ export default function StudioPage() {
   const [appearance, setAppearance] = useState<AppearanceProfile | null>(null);
   const [hairstyle, setHairstyle] = useState<"auto" | "short" | "long">("auto");
   const [metalFinish, setMetalFinish] = useState<MetalFinish>("yellow_gold");
-  const [cameraPreset, setCameraPreset] = useState<CameraPreset>("front");
+  const [cameraPreset, setCameraPreset] = useState<CameraPreset>("three_quarter");
   const [offsetMm, setOffsetMm] = useState<[number, number, number]>([0, 0, 0]);
   const [pickLandmarkMode, setPickLandmarkMode] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -86,6 +90,7 @@ export default function StudioPage() {
   const [photoSize, setPhotoSize] = useState<{ width: number; height: number } | null>(null);
   const [photoBounds, setPhotoBounds] = useState<PhotoBounds | null>(null);
   const [comparisonPosition, setComparisonPosition] = useState(50);
+  const [jewelrySize, setJewelrySize] = useState(1);
   const [photoAnchorOverride, setPhotoAnchorOverride] = useState<{ key: string; uv: [number, number] } | null>(null);
   const [modelExpanded, setModelExpanded] = useState(false);
 
@@ -142,7 +147,9 @@ export default function StudioPage() {
       .then((assets) => {
         if (!active) return;
         setJewelryAssets(assets);
-        const defaultAsset = assets.find((asset) => asset.anchor_target === "lobe") ?? assets[0];
+        const defaultAsset = assets.find((asset) => asset.name === "Royal Jhumka")
+          ?? assets.find((asset) => asset.anchor_target === "lobe")
+          ?? assets[0];
         if (defaultAsset) {
           setSelectedAssetId(defaultAsset.id);
           setTarget(defaultAsset.anchor_target);
@@ -224,6 +231,21 @@ export default function StudioPage() {
     setPickLandmarkMode(false);
     setPhotoAnchorOverride(null);
     photoDragRef.current = null;
+  };
+
+  const applyAppearanceProfile = (profile: AppearanceProfile) => {
+    setAppearance(profile);
+    if (profile.visible_ear === "left" || profile.visible_ear === "right") {
+      setEarSide(profile.visible_ear);
+      setCameraPreset(profile.visible_ear === "left" ? "left_ear" : "right_ear");
+    } else {
+      setCameraPreset("three_quarter");
+    }
+  };
+
+  const selectEar = (side: "left" | "right") => {
+    setEarSide(side);
+    setCameraPreset(side === "left" ? "left_ear" : "right_ear");
   };
 
   const capturePhoto = () => {
@@ -320,7 +342,7 @@ export default function StudioPage() {
       setPickLandmarkMode(false);
       setHeadGlbUrl(`${API_BASE}/storage/runs/${session.id}/reconstructed.glb`);
       setAnchors(await getSessionAnchors(session.id));
-      setAppearance(await getSessionAppearance(session.id));
+      applyAppearanceProfile(await getSessionAppearance(session.id));
       setJobStatus("Synthetic reconstruction complete.");
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not run the synthetic scan.");
@@ -356,7 +378,7 @@ export default function StudioPage() {
         profile = await updateSessionHairstyle(session.id, hairstyle);
         setHeadGlbUrl(`${API_BASE}/storage/runs/${session.id}/reconstructed.glb?v=${Date.now()}`);
       }
-      setAppearance(profile);
+      applyAppearanceProfile(profile);
       setJobStatus("Face reconstruction complete. Adjust the ear anchor if needed.");
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not reconstruct this upload.");
@@ -444,6 +466,58 @@ export default function StudioPage() {
     void handlePickPoint(xyz);
   };
 
+  const updateComparisonFromPointer = (clientX: number) => {
+    const stage = photoStageRef.current;
+    if (!stage) return;
+    const bounds = stage.getBoundingClientRect();
+    const percentage = ((clientX - bounds.left) / bounds.width) * 100;
+    setComparisonPosition(Math.min(100, Math.max(0, percentage)));
+  };
+
+  const handleDividerPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    updateComparisonFromPointer(event.clientX);
+  };
+
+  const handleDividerPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.stopPropagation();
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      updateComparisonFromPointer(event.clientX);
+    }
+  };
+
+  const handleDividerPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.stopPropagation();
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const handleDividerKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
+      event.preventDefault();
+      setComparisonPosition((value) => Math.max(0, value - 2));
+    } else if (event.key === "ArrowRight" || event.key === "ArrowUp") {
+      event.preventDefault();
+      setComparisonPosition((value) => Math.min(100, value + 2));
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setComparisonPosition(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setComparisonPosition(100);
+    }
+  };
+
+  const scrollCarousel = (direction: -1 | 1) => {
+    jewelryCarouselRef.current?.scrollBy({
+      left: direction * 260,
+      behavior: "smooth",
+    });
+  };
+
   const handleTargetChange = (nextTarget: "lobe" | "helix") => {
     setTarget(nextTarget);
     const targetAsset = jewelryAssets.find((asset) => asset.anchor_target === nextTarget);
@@ -456,7 +530,7 @@ export default function StudioPage() {
     setErrorMessage("");
     try {
       const profile = await updateSessionHairstyle(sessionId, value);
-      setAppearance(profile);
+      applyAppearanceProfile(profile);
       setHeadGlbUrl(`${API_BASE}/storage/runs/${sessionId}/reconstructed.glb?v=${Date.now()}`);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not update hairstyle.");
@@ -470,15 +544,17 @@ export default function StudioPage() {
     : anchors?.photo_anchors_2d?.[earSide]?.[target]
       ?? appearance?.photo_anchors_2d?.[earSide]?.[target]
       ?? null;
-  const photoScalePxPerMm = appearance?.interocular_px
-    && appearance.reference_image_size?.width
-    && photoBounds
-    ? appearance.interocular_px / 63 * photoBounds.width / appearance.reference_image_size.width
-    : null;
   const selectedAsset = jewelryAssets.find((asset) => asset.id === selectedAssetId) ?? null;
+  const orderedJewelryAssets = [...jewelryAssets].sort((a, b) => {
+    const order = ["Royal Jhumka", "Classic Huggie Hoop", "Solitaire Halo Stud", "Sculpted Helix Cuff"];
+    return order.indexOf(a.name) - order.indexOf(b.name);
+  });
   const jewelryGlbUrl = selectedAsset
     ? new URL(selectedAsset.glb_url, `${API_BASE}/`).toString()
     : null;
+  const overlayHeightRatio = selectedAsset?.category === "jhumka" || selectedAsset?.category === "hoop"
+    ? 54 / 220
+    : 26 / 220;
   const photoUrl = uploadFile?.type.startsWith("image/") && uploadPreviewUrl
     ? uploadPreviewUrl
     : appearance?.reference_image_name && sessionId
@@ -510,7 +586,9 @@ export default function StudioPage() {
         right: 14,
         bottom: 14,
         zIndex: 5,
-        width: 260,
+        width: 220,
+        height: 260,
+        boxSizing: "border-box",
         background: "rgba(17, 20, 26, 0.94)",
         padding: 10,
         border: "1px solid rgba(255,255,255,.2)",
@@ -520,16 +598,75 @@ export default function StudioPage() {
 
   return (
     <main style={{ maxWidth: 1440, margin: "0 auto", padding: "24px clamp(14px, 3vw, 36px)", color: "#f1f5f9" }}>
-      <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 16, marginBottom: 18 }}>
+      <header style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 18, padding: "12px 14px", border: "1px solid #2d323d", borderRadius: 16, background: "#151820" }}>
         <div>
-          <h1 style={{ margin: 0, fontSize: 25 }}>JewelFit Studio</h1>
-          <p style={{ margin: "5px 0 0", color: "#9aa4b2", fontSize: 14 }}>
-            Photorealistic try-on, with a rotatable 3D fit preview
+          <h1 style={{ margin: 0, fontSize: 22 }}>JewelFit</h1>
+          <p style={{ margin: "4px 0 0", color: "#c5a35b", fontSize: 12, letterSpacing: ".08em" }}>
+            Try • Explore • Choose
           </p>
         </div>
-        <button onClick={handleRunDemo} disabled={loading} style={{ ...controlButton, background: "#f5c96b", color: "#171717", fontWeight: 700 }}>
-          {loading ? "Reconstructing..." : "Run Synthetic Demo"}
-        </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/x-msvideo,video/x-matroska,video/webm"
+          onChange={(event) => {
+            setSourceMedia(event.target.files?.[0] ?? null);
+            setErrorMessage("");
+          }}
+          style={{ display: "none" }}
+        />
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 7 }}>
+          <button type="button" onClick={() => fileInputRef.current?.click()} style={{ ...controlButton, background: "#f5c96b", color: "#171717", fontWeight: 700 }}>
+            Upload Photo
+          </button>
+          <button type="button" onClick={() => cameraActive ? stopCamera() : void startCamera()} disabled={loading || recording} style={controlButton}>
+            {cameraActive ? "Stop Camera" : "Live Camera"}
+          </button>
+          <button type="button" onClick={handleRunDemo} disabled={loading} style={{ ...controlButton, padding: "8px 10px", color: "#cbd5e1" }}>
+            {loading ? "Working…" : "Demo"}
+          </button>
+          <span aria-label="Ear selection" style={{ display: "flex", gap: 4 }}>
+            {(["left", "right"] as const).map((side) => (
+              <button
+                key={side}
+                type="button"
+                aria-pressed={earSide === side}
+                onClick={() => selectEar(side)}
+                style={{
+                  ...controlButton,
+                  padding: "8px 10px",
+                  borderColor: earSide === side ? "#f5c96b" : "#343943",
+                  textTransform: "capitalize",
+                }}
+              >
+                {side} Ear
+              </button>
+            ))}
+          </span>
+          <span aria-label="Metal finish" style={{ display: "flex", gap: 4 }}>
+            {([
+              ["yellow_gold", "18k Yellow Gold"],
+              ["white_gold", "White Gold"],
+              ["rose_gold", "18k Rose Gold"],
+            ] as const).map(([finish, label]) => (
+              <button
+                key={finish}
+                type="button"
+                aria-pressed={metalFinish === finish}
+                onClick={() => setMetalFinish(finish)}
+                style={{
+                  ...controlButton,
+                  padding: "8px 9px",
+                  fontSize: 11,
+                  whiteSpace: "nowrap",
+                  borderColor: metalFinish === finish ? "#f5c96b" : "#343943",
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </span>
+        </div>
       </header>
 
       <section
@@ -545,8 +682,8 @@ export default function StudioPage() {
           style={{
             position: "relative",
             width: "100%",
-            height: "min(52vh, 500px)",
-            minHeight: 310,
+            height: "min(58vh, 620px)",
+            minHeight: 360,
             overflow: "hidden",
             borderRadius: 16,
             border: "1px solid #2d323d",
@@ -584,29 +721,24 @@ export default function StudioPage() {
                 pointerEvents: "none",
               }}
             >
-              <div style={{ position: "absolute", left: photoBounds.left, top: photoBounds.top, width: photoBounds.width, height: photoBounds.height, filter: "drop-shadow(0 3px 4px rgba(0,0,0,.4))" }}>
-                <TryOnCanvas
-                  viewMode="photo-overlay"
-                  headGlbUrl={null}
+              <div style={{ position: "absolute", left: photoBounds.left, top: photoBounds.top, width: photoBounds.width, height: photoBounds.height }}>
+                <PhotoJewelryOverlay
                   jewelryGlbUrl={jewelryGlbUrl}
-                  anchor={activeAnchor}
                   photoAnchor={photoAnchor}
-                  photoScalePxPerMm={photoScalePxPerMm}
+                  faceWidthNorm={appearance?.face_width_norm ?? null}
                   headPose={appearance?.head_pose}
                   metalFinish={metalFinish}
-                  cameraPreset={cameraPreset}
-                  offsetMm={offsetMm}
-                  pickLandmarkMode={false}
-                  canvasHeight="100%"
-                  onPickPoint={handlePickPoint}
+                  sizeScale={jewelrySize}
+                  heightRatio={overlayHeightRatio}
+                  onError={setErrorMessage}
                 />
               </div>
             </div>
           )}
           {photoUrl && (
             <>
-              <span style={{ position: "absolute", left: 16, top: 16, zIndex: 3, padding: "6px 10px", borderRadius: 20, background: "rgba(7,9,12,.72)", fontSize: 12, fontWeight: 700, pointerEvents: "none" }}>BEFORE</span>
-              <span style={{ position: "absolute", right: 16, top: 16, zIndex: 3, padding: "6px 10px", borderRadius: 20, background: "rgba(245,201,107,.92)", color: "#171717", fontSize: 12, fontWeight: 700, pointerEvents: "none" }}>AFTER</span>
+              <span style={{ position: "absolute", left: 16, top: 16, zIndex: 3, padding: "7px 12px", borderRadius: 20, background: "rgba(7,9,12,.78)", border: "1px solid rgba(255,255,255,.2)", fontSize: 12, fontWeight: 700, pointerEvents: "none" }}>BEFORE</span>
+              <span style={{ position: "absolute", right: 16, top: 16, zIndex: 3, padding: "7px 12px", borderRadius: 20, background: "rgba(245,201,107,.94)", color: "#171717", fontSize: 12, fontWeight: 700, pointerEvents: "none" }}>AFTER</span>
               <div
                 aria-hidden="true"
                 style={{
@@ -621,25 +753,45 @@ export default function StudioPage() {
                   pointerEvents: "none",
                 }}
               />
+              <div
+                role="slider"
+                aria-label="Before and after comparison"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(comparisonPosition)}
+                tabIndex={0}
+                onPointerDown={handleDividerPointerDown}
+                onPointerMove={handleDividerPointerMove}
+                onPointerUp={handleDividerPointerUp}
+                onPointerCancel={handleDividerPointerUp}
+                onKeyDown={handleDividerKeyDown}
+                style={{
+                  position: "absolute",
+                  left: `${comparisonPosition}%`,
+                  top: "50%",
+                  zIndex: 6,
+                  width: 42,
+                  height: 42,
+                  transform: "translate(-50%, -50%)",
+                  display: "grid",
+                  placeItems: "center",
+                  borderRadius: "50%",
+                  border: "2px solid #fff",
+                  background: "rgba(17,20,26,.88)",
+                  color: "#fff",
+                  boxShadow: "0 3px 14px rgba(0,0,0,.42)",
+                  cursor: "ew-resize",
+                  touchAction: "none",
+                  userSelect: "none",
+                  fontSize: 17,
+                  fontWeight: 700,
+                }}
+              >
+                ‹ ›
+              </div>
             </>
           )}
         </div>
-
-        {photoUrl && (
-          <label style={{ display: "flex", alignItems: "center", gap: 12, margin: "9px 4px 0", color: "#cbd5e1", fontSize: 12 }}>
-            <span>Before</span>
-            <input
-              aria-label="Before and after comparison slider"
-              type="range"
-              min={0}
-              max={100}
-              value={comparisonPosition}
-              onChange={(event) => setComparisonPosition(Number(event.target.value))}
-              style={{ flex: 1, accentColor: "#f5c96b" }}
-            />
-            <span>After</span>
-          </label>
-        )}
 
         {headGlbUrl && (
           <section
@@ -658,35 +810,52 @@ export default function StudioPage() {
                 </button>
               </div>
             </header>
-            <div style={{ flex: modelExpanded ? 1 : undefined, minHeight: 0 }}>
+            <div style={{ flex: modelExpanded ? 1 : undefined, minHeight: 0, height: modelExpanded ? undefined : 200 }}>
               <TryOnCanvas
                 key="model-preview"
                 viewMode="model"
-                canvasHeight={modelExpanded ? "calc(100vh - 92px)" : "230px"}
+                canvasHeight={modelExpanded ? "calc(100vh - 92px)" : "200px"}
                 headGlbUrl={headGlbUrl}
                 jewelryGlbUrl={jewelryGlbUrl}
                 anchor={activeAnchor}
                 metalFinish={metalFinish}
                 cameraPreset={cameraPreset}
+                earSide={earSide}
+                anchorTarget={target}
                 offsetMm={offsetMm}
                 pickLandmarkMode={pickLandmarkMode}
                 onPickPoint={handlePickPoint}
+                onError={setErrorMessage}
               />
             </div>
           </section>
         )}
       </section>
 
-      {photoUrl && (
-        <p style={{ margin: "-9px 4px 12px", color: "#aab2bf", fontSize: 12 }}>
-          Click or drag on the photo to place the selected jewelry.
-        </p>
-      )}
+      {photoUrl && <p style={{ margin: "-8px 4px 12px", color: "#aab2bf", fontSize: 12 }}>Click or drag on the photo to place the jewelry; drag the center handle to compare.</p>}
 
-      <section aria-label="Jewelry and metal selection" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: 12, alignItems: "center", margin: "0 0 16px" }}>
-        <div style={{ display: "flex", gap: 9, overflowX: "auto", padding: "2px 0 8px" }}>
-          {jewelryAssets.map((asset) => {
+      <section
+        aria-label="Jewelry Carousel"
+        style={{
+          position: "relative",
+          zIndex: 1,
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          padding: "10px 12px",
+          margin: "0 0 16px",
+          border: "1px solid #383d47",
+          borderRadius: 16,
+          background: "rgba(17,20,26,.96)",
+          boxShadow: "0 -8px 30px rgba(0,0,0,.3)",
+          backdropFilter: "blur(14px)",
+        }}
+      >
+        <button type="button" aria-label="Previous jewelry designs" onClick={() => scrollCarousel(-1)} style={{ ...controlButton, padding: "9px 12px", fontSize: 18 }}>‹</button>
+        <div ref={jewelryCarouselRef} style={{ display: "flex", flex: 1, minWidth: 0, gap: 9, overflowX: "auto", scrollBehavior: "smooth", scrollbarWidth: "thin" }}>
+          {orderedJewelryAssets.map((asset) => {
             const selected = asset.id === selectedAssetId;
+            const thumbnailUrl = new URL(asset.glb_url, `${API_BASE}/`).toString();
             return (
               <button
                 key={asset.id}
@@ -698,59 +867,46 @@ export default function StudioPage() {
                 }}
                 style={{
                   ...controlButton,
-                  flex: "0 0 auto",
-                  minWidth: 132,
-                  padding: "8px 10px",
+                  flex: "0 0 142px",
+                  padding: "6px 8px",
                   borderColor: selected ? "#f5c96b" : "#343943",
-                  background: selected ? "#2a261c" : "#151820",
+                  background: selected ? "#29251b" : "#191d25",
                   textAlign: "left",
                 }}
               >
-                <span style={{ display: "block", fontSize: 12, fontWeight: 700 }}>{asset.name}</span>
-                <span style={{ display: "block", marginTop: 3, color: "#9aa4b2", fontSize: 10 }}>{asset.anchor_target === "helix" ? "Helix cuff" : "Lobe jewelry"}</span>
+                <span style={{ display: "grid", placeItems: "center", height: 74, marginBottom: 4, overflow: "hidden", borderRadius: 8, background: "radial-gradient(ellipse at 50% 40%, #363a42, #191c22)" }}>
+                  <JewelryThumbnail url={thumbnailUrl} finish={metalFinish} name={asset.name} />
+                </span>
+                <span style={{ display: "block", fontSize: 11, fontWeight: 700, whiteSpace: "nowrap" }}>{asset.name}</span>
+                <span style={{ display: "block", marginTop: 2, color: "#9aa4b2", fontSize: 9 }}>{asset.anchor_target === "helix" ? "Helix cuff" : "Lobe jewelry"}</span>
               </button>
             );
           })}
           {jewelryAssets.length === 0 && <span style={{ color: "#9aa4b2", fontSize: 13 }}>Loading jewelry designs…</span>}
         </div>
-        <div aria-label="Metal finish" style={{ display: "flex", flexWrap: "nowrap", justifyContent: "flex-end", gap: 5 }}>
-          {([
-            ["yellow_gold", "18k Yellow Gold"],
-            ["white_gold", "White Gold"],
-            ["rose_gold", "18k Rose Gold"],
-          ] as const).map(([finish, label]) => (
-            <button
-              key={finish}
-              type="button"
-              aria-pressed={metalFinish === finish}
-              onClick={() => setMetalFinish(finish)}
-              style={{
-                ...controlButton,
-                padding: "7px 8px",
-                whiteSpace: "nowrap",
-                fontSize: 10,
-                borderColor: metalFinish === finish ? "#f5c96b" : "#343943",
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <button type="button" aria-label="Next jewelry designs" onClick={() => scrollCarousel(1)} style={{ ...controlButton, padding: "9px 12px", fontSize: 18 }}>›</button>
+        <label style={{ display: "grid", gap: 4, minWidth: 110, color: "#cbd5e1", fontSize: 10 }}>
+          Size
+          <input
+            aria-label="Jewelry size"
+            type="range"
+            min={0.65}
+            max={1.6}
+            step={0.05}
+            value={jewelrySize}
+            onChange={(event) => setJewelrySize(Number(event.target.value))}
+            style={{ accentColor: "#f5c96b" }}
+          />
+        </label>
       </section>
 
       <section aria-label="Upload or capture a face photo" style={{ padding: 14, marginBottom: 16, border: "1px solid #2d323d", borderRadius: 14, background: "#151820" }}>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
-          <label style={{ flex: "1 1 300px", fontSize: 13 }}>
-            <span style={{ display: "block", marginBottom: 6, color: "#cbd5e1" }}>Choose a face photo or turntable video (max 250 MB)</span>
-            <input
-              type="file"
-              accept="image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/x-msvideo,video/x-matroska,video/webm"
-              onChange={(event) => {
-                setSourceMedia(event.target.files?.[0] ?? null);
-                setErrorMessage("");
-              }}
-            />
-          </label>
+          <div style={{ flex: "1 1 300px", fontSize: 13 }}>
+            <span style={{ display: "block", marginBottom: 6, color: "#cbd5e1" }}>Photo or turntable video (max 250 MB)</span>
+            <span style={{ color: "#9aa4b2", fontSize: 12 }}>{uploadFile?.name ?? "No media selected"}</span>
+            <button type="button" onClick={() => fileInputRef.current?.click()} style={{ ...controlButton, display: "block", marginTop: 8, padding: "7px 10px", fontSize: 12 }}>Choose media</button>
+          </div>
           <label style={{ flex: "1 1 300px", fontSize: 12, color: "#cbd5e1" }}>
             <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} style={{ marginRight: 8 }} />
             I consent to local processing; media stays on this machine.
@@ -792,6 +948,7 @@ export default function StudioPage() {
           <div aria-label="Detected appearance profile" style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10, padding: "7px 10px", borderRadius: 10, background: "#20242c", fontSize: 12 }}>
             <strong>Profile</strong>
             <span>Face: {appearance.face_type}</span>
+            <span>Visible ear: {appearance.visible_ear ?? "both"}</span>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
               Skin <span aria-label={`Skin tone ${appearance.skin_hex}`} style={{ width: 15, height: 15, borderRadius: "50%", background: appearance.skin_hex, border: "1px solid #cbd5e1" }} />
               {appearance.skin_hex}
@@ -814,10 +971,6 @@ export default function StudioPage() {
           <option value="short">Short Smart</option>
           <option value="long">Long Hair</option>
         </select>
-        <div style={{ display: "flex", gap: 6, marginLeft: "auto" }}>
-          <button type="button" aria-pressed={earSide === "left"} onClick={() => { setEarSide("left"); setCameraPreset("left_ear"); }} style={controlButton}>Left Ear</button>
-          <button type="button" aria-pressed={earSide === "right"} onClick={() => { setEarSide("right"); setCameraPreset("right_ear"); }} style={controlButton}>Right Ear</button>
-        </div>
       </section>
     </main>
   );

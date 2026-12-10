@@ -26,11 +26,14 @@ interface TryOnCanvasProps {
   photoAnchor?: [number, number] | null;
   photoScalePxPerMm?: number | null;
   headPose?: HeadPose | null;
+  earSide?: "left" | "right";
+  anchorTarget?: "lobe" | "helix";
   metalFinish: MetalFinish;
   cameraPreset: CameraPreset;
   offsetMm: [number, number, number];
   pickLandmarkMode: boolean;
   onPickPoint?: (xyz: [number, number, number]) => void;
+  onError?: (message: string) => void;
 }
 
 const METAL_COLORS: Record<MetalFinish, { color: number; metalness: number; roughness: number }> = {
@@ -54,6 +57,34 @@ function createGemMaterial(pearl: boolean): THREE.MeshPhysicalMaterial {
   });
 }
 
+function frameHeadCamera(
+  camera: THREE.PerspectiveCamera,
+  controls: OrbitControls | null,
+  bounds: { center: THREE.Vector3; radius: number } | null,
+  preset: CameraPreset,
+  earSide: "left" | "right",
+): void {
+  const center = bounds?.center.clone() ?? new THREE.Vector3(0, -5, 0);
+  const radius = bounds?.radius ?? 150;
+  const frontDirection = new THREE.Vector3(0, 0, 1);
+  if (preset !== "front") {
+    const side = preset === "left_ear" ? "left" : preset === "right_ear" ? "right" : earSide;
+    const sign = side === "left" ? -1 : 1;
+    frontDirection.set(sign * Math.sin(THREE.MathUtils.degToRad(42)), 0, Math.cos(THREE.MathUtils.degToRad(42)));
+  }
+  const distance = Math.max(radius / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * 1.45, 180);
+  camera.position.copy(center).add(frontDirection.multiplyScalar(distance));
+  camera.near = Math.max(0.1, distance / 1000);
+  camera.far = distance * 5;
+  camera.updateProjectionMatrix();
+  if (controls) {
+    controls.target.copy(center);
+    controls.update();
+  } else {
+    camera.lookAt(center);
+  }
+}
+
 export default function TryOnCanvas({
   viewMode = "model",
   canvasHeight = "320px",
@@ -63,11 +94,14 @@ export default function TryOnCanvas({
   photoAnchor = null,
   photoScalePxPerMm = null,
   headPose = null,
+  earSide = "left",
+  anchorTarget = "lobe",
   metalFinish,
   cameraPreset,
   offsetMm,
   pickLandmarkMode,
   onPickPoint,
+  onError,
 }: TryOnCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -75,6 +109,11 @@ export default function TryOnCanvas({
   const controlsRef = useRef<OrbitControls | null>(null);
   const headGroupRef = useRef<THREE.Group>(new THREE.Group());
   const jewelryGroupRef = useRef<THREE.Group>(new THREE.Group());
+  const headBoundsRef = useRef<{ center: THREE.Vector3; radius: number } | null>(null);
+  const cameraPresetRef = useRef(cameraPreset);
+  const earSideRef = useRef(earSide);
+  cameraPresetRef.current = cameraPreset;
+  earSideRef.current = earSide;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -163,10 +202,13 @@ export default function TryOnCanvas({
       camera.updateProjectionMatrix();
       renderer.setSize(nextWidth, nextHeight);
     };
+    const resizeObserver = new ResizeObserver(onResize);
+    resizeObserver.observe(container);
     window.addEventListener("resize", onResize);
 
     return () => {
       cancelAnimationFrame(animId);
+      resizeObserver.disconnect();
       window.removeEventListener("resize", onResize);
       scene.environment = null;
       environmentTexture.dispose();
@@ -180,6 +222,7 @@ export default function TryOnCanvas({
     const loader = new GLTFLoader();
     const group = headGroupRef.current;
     group.clear();
+    headBoundsRef.current = null;
 
     if (viewMode !== "model" || !headGlbUrl) return;
 
@@ -195,26 +238,34 @@ export default function TryOnCanvas({
               material.map.needsUpdate = true;
             }
             material.flatShading = false;
-            if (child.name === "head_skin") {
-              material.roughness = 0.65;
-              material.metalness = 0.0;
-              material.envMapIntensity = 0.12;
-              if (!material.map) material.color.multiplyScalar(0.6);
-            } else if (child.name === "hair_mesh") {
-              material.roughness = 0.65;
-              material.metalness = 0.0;
-              material.envMapIntensity = 0.18;
-            } else if (child.name === "eyeballs") {
-              material.roughness = 0.32;
-              material.metalness = 0.0;
+            if (["head_skin", "hair_mesh", "eyeballs", "irises", "pupils"].includes(child.name)) {
+              material.color.setHex(0xa6abb3);
+              material.roughness = 0.52;
+              material.metalness = 0.06;
+              material.envMapIntensity = 0.3;
             }
             material.needsUpdate = true;
           }
         });
       });
       group.add(gltf.scene);
+      const bounds = new THREE.Box3().setFromObject(gltf.scene);
+      const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+      headBoundsRef.current = { center: sphere.center.clone(), radius: sphere.radius };
+      const camera = cameraRef.current;
+      if (camera instanceof THREE.PerspectiveCamera) {
+        frameHeadCamera(
+          camera,
+          controlsRef.current,
+          headBoundsRef.current,
+          cameraPresetRef.current,
+          earSideRef.current,
+        );
+      }
+    }, undefined, () => {
+      onError?.("Could not load the reconstructed 3D head.");
     });
-  }, [headGlbUrl, viewMode]);
+  }, [headGlbUrl, viewMode, onError]);
 
   // Load Jewelry GLB
   useEffect(() => {
@@ -268,8 +319,10 @@ export default function TryOnCanvas({
           : applyFinish(child.material);
       });
       group.add(gltf.scene);
+    }, undefined, () => {
+      onError?.("Could not load the selected jewelry model.");
     });
-  }, [jewelryGlbUrl, metalFinish]);
+  }, [jewelryGlbUrl, metalFinish, onError]);
 
   // Align jewelry to 6-DoF ear anchor + user fine-tune nudges
   useEffect(() => {
@@ -278,6 +331,10 @@ export default function TryOnCanvas({
     const [px, py, pz] = anchor.position_xyz;
     const normal = new THREE.Vector3(...anchor.normal_xyz).normalize();
     const up = new THREE.Vector3(...anchor.up_xyz).normalize();
+    if (viewMode === "model" && anchorTarget === "lobe") {
+      normal.set(earSide === "left" ? -0.72 : 0.72, 0, 0.69).normalize();
+      up.set(0, 1, 0).addScaledVector(normal, -normal.y).normalize();
+    }
     const right = new THREE.Vector3().crossVectors(up, normal).normalize();
     const rotMat = new THREE.Matrix4().makeBasis(right, up, normal);
     const anchorRotation = new THREE.Quaternion().setFromRotationMatrix(rotMat);
@@ -305,7 +362,7 @@ export default function TryOnCanvas({
       group.position.set(px + offsetMm[0], py + offsetMm[1], pz + offsetMm[2]);
       group.quaternion.copy(anchorRotation);
     }
-  }, [anchor, offsetMm, viewMode, photoAnchor, photoScalePxPerMm, headPose]);
+  }, [anchor, anchorTarget, earSide, offsetMm, viewMode, photoAnchor, photoScalePxPerMm, headPose]);
 
   // Camera Presets
   useEffect(() => {
@@ -313,16 +370,8 @@ export default function TryOnCanvas({
     const controls = controlsRef.current;
     if (viewMode !== "model" || !(camera instanceof THREE.PerspectiveCamera) || !controls) return;
 
-    const presets: Record<CameraPreset, [number, number, number]> = {
-      front: [0, 0, 380],
-      left_ear: [-230, -5, 35],
-      right_ear: [230, -5, 35],
-      three_quarter: [-170, 20, 250],
-    };
-    camera.position.set(...presets[cameraPreset]);
-    controls.target.set(0, -5, 0);
-    controls.update();
-  }, [cameraPreset, viewMode]);
+    frameHeadCamera(camera, controls, headBoundsRef.current, cameraPreset, earSide);
+  }, [cameraPreset, earSide, viewMode]);
 
   // Option A: Interactive Raycast Landmark Picker
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
