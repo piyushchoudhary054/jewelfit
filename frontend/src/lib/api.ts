@@ -40,6 +40,18 @@ export interface JewelryAsset {
   anchor_target: "lobe" | "helix";
 }
 
+export interface AppearanceProfile {
+  face_type: "oval" | "round" | "square" | "heart" | "oblong";
+  face_ratios: Record<string, number>;
+  skin_rgb: [number, number, number] | number[];
+  skin_hex: string;
+  hair_length: "short" | "long";
+  hair_color_rgb: [number, number, number] | number[];
+  hair_color_hex: string;
+  hairstyle_selection: "auto" | "short" | "long";
+  applied_hair_length: "short" | "long";
+}
+
 async function responseError(response: Response): Promise<Error> {
   const body = await response.json().catch(() => null);
   return new Error(body?.detail || `Request failed (${response.status}).`);
@@ -92,6 +104,25 @@ export async function getReconstructionJob(jobId: string): Promise<Reconstructio
 
 export async function getSessionAnchors(sessionId: string): Promise<EarAnchorsResponse> {
   const response = await fetch(`${API_BASE}/api/v1/sessions/${sessionId}/anchors`);
+  if (!response.ok) throw await responseError(response);
+  return response.json();
+}
+
+export async function getSessionAppearance(sessionId: string): Promise<AppearanceProfile> {
+  const response = await fetch(`${API_BASE}/api/v1/sessions/${sessionId}/appearance`);
+  if (!response.ok) throw await responseError(response);
+  return response.json();
+}
+
+export async function updateSessionHairstyle(
+  sessionId: string,
+  hairstyle: "auto" | "short" | "long"
+): Promise<AppearanceProfile> {
+  const response = await fetch(`${API_BASE}/api/v1/sessions/${sessionId}/hairstyle`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ hairstyle }),
+  });
   if (!response.ok) throw await responseError(response);
   return response.json();
 }

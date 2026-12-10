@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import numpy as np
+import trimesh
 
 from pipeline.templates.flame_adapter import get_active_template
 
@@ -33,7 +34,18 @@ def solve_ear_anchors(
     manual_overrides: dict | None = None,
 ) -> dict:
     template = get_active_template()
-    canonical = template.default_ear_landmarks()
+    reconstructed_path = session_dir / "reconstructed.glb"
+    mesh_anchor_solver = getattr(template, "ear_landmarks_for_mesh", None)
+    if reconstructed_path.is_file() and callable(mesh_anchor_solver):
+        reconstructed = trimesh.load(reconstructed_path, force="scene")
+        head_mesh = reconstructed.geometry.get("head_skin")
+        if head_mesh is None:
+            raise ValueError(
+                f"Reconstructed avatar at {reconstructed_path} has no head_skin mesh."
+            )
+        canonical = mesh_anchor_solver(head_mesh, offset_mm=0.3)
+    else:
+        canonical = template.default_ear_landmarks()
 
     solved: dict = {
         "template_used": template.template_name,

@@ -16,7 +16,7 @@ from pipeline.landmarks.face_mesh import (
     _face_mesh_triangles,
 )
 from pipeline.reconstruct.face_texture import (
-    SKIN_SAMPLE_INDICES,
+    _vertex_image_uvs,
     apply_face_texture,
     clamp_glb_texture_wrapping,
 )
@@ -43,36 +43,34 @@ def _face_landmarks():
     return points
 
 
-def _inside_polygon(points, polygon):
-    inside = np.zeros(len(points), dtype=bool)
-    previous = polygon[-1]
-    for current in polygon:
-        crosses_y = (current[1] > points[:, 1]) != (previous[1] > points[:, 1])
-        crossing_x = (
-            (previous[0] - current[0])
-            * (points[:, 1] - current[1])
-            / (previous[1] - current[1] + np.finfo(float).eps)
-            + current[0]
-        )
-        inside ^= crosses_y & (points[:, 0] < crossing_x)
-        previous = current
-    return inside
-
-
 def _face_observation(image_path: Path):
     import mediapipe as mp
 
     normalized = np.zeros((478, 3), dtype=np.float64)
     angles = np.linspace(0.0, 2.0 * np.pi, 478, endpoint=False)
-    normalized[:, 0] = 0.5 + 0.2 * np.cos(angles)
-    normalized[:, 1] = 0.48 + 0.3 * np.sin(angles)
+    points = np.column_stack(
+        (
+            55.0 * np.cos(angles),
+            55.0 * np.sin(angles),
+            8.0 * np.sin(2.0 * angles),
+        )
+    )
+    points[10] = [0.0, 57.0, 0.0]
+    points[152] = [0.0, -57.0, 0.0]
+    points[33] = [-31.5, 15.0, 0.0]
+    points[263] = [31.5, 15.0, 0.0]
+    points[133] = [-14.0, 15.0, 0.0]
+    points[362] = [14.0, 15.0, 0.0]
+    points[468] = [-22.0, 15.0, 1.0]
+    points[473] = [22.0, 15.0, 1.0]
+    normalized[:, 0] = 0.5 + points[:, 0] / 150.0
+    normalized[:, 1] = 0.5 - points[:, 1] / 150.0
+    normalized[:, 2] = -points[:, 2] / 150.0
     for ordinal, index in enumerate(FACE_OVAL_INDICES):
-        angle = 2.0 * np.pi * ordinal / len(FACE_OVAL_INDICES)
-        normalized[index, :2] = [0.5 + 0.22 * np.cos(angle), 0.48 + 0.34 * np.sin(angle)]
-    normalized[123, :2] = [0.41, 0.52]
-    normalized[352, :2] = [0.59, 0.52]
-    normalized[205, :2] = [0.42, 0.56]
-    normalized[425, :2] = [0.58, 0.56]
+        angle = np.pi / 2.0 - ordinal * 2.0 * np.pi / (len(FACE_OVAL_INDICES) - 1)
+        normalized[index, :2] = [0.5 + 0.24 * np.cos(angle), 0.5 - 0.34 * np.sin(angle)]
+        points[index, 0] = (normalized[index, 0] - 0.5) * 150.0
+        points[index, 1] = (0.5 - normalized[index, 1]) * 150.0
 
     image_width, image_height = Image.open(image_path).size
     eye_center_px = (image_width * 0.5, image_height * 0.42)
@@ -80,7 +78,7 @@ def _face_observation(image_path: Path):
     scale = 63.0 / eye_distance_px
     return FaceLandmarkObservation(
         image_path=image_path,
-        points_xyz=_face_landmarks(),
+        points_xyz=points,
         normalized_xyz=normalized,
         triangles=_face_mesh_triangles(mp),
         eye_center_px=eye_center_px,
@@ -96,7 +94,7 @@ def test_detailed_proxy_deforms_to_478_face_landmarks():
 
     assert proxy.template_name == "detailed_parametric_head_ear_v2"
     assert len(base_mesh.vertices) > 5000
-    assert len(fitted_mesh.vertices) < len(base_mesh.vertices)
+    assert len(fitted_mesh.vertices) == len(base_mesh.vertices)
     assert np.max(np.abs(fitted_mesh.bounds - base_mesh.bounds)) > 1.0
 
 
@@ -112,56 +110,43 @@ def test_mediapipe_tessellation_covers_face_landmark_indices():
     assert triangles.max() < 478
 
 
-def test_face_texture_projects_photo_and_closes_feature_openings(tmp_path):
+def test_face_texture_is_unified_upright_and_embeds_full_head_texture(tmp_path):
     photo_path = tmp_path / "face.png"
     Image.new("RGB", (256, 256), color=(150, 100, 90)).save(photo_path)
     observation = _face_observation(photo_path)
-    photo_pixels = np.asarray(Image.open(photo_path)).copy()
-    sample_colors = (
-        (200, 100, 80),
-        (180, 100, 80),
-        (160, 100, 80),
-        (140, 100, 80),
-        (120, 100, 80),
-    )
-    for index, color in zip(SKIN_SAMPLE_INDICES, sample_colors):
-        x = int(observation.normalized_xyz[index, 0] * photo_pixels.shape[1])
-        y = int(observation.normalized_xyz[index, 1] * photo_pixels.shape[0])
-        photo_pixels[y - 2 : y + 3, x - 2 : x + 3] = color
-    Image.fromarray(photo_pixels).save(photo_path)
     shell_mesh = ParametricHeadEarProxy().generate_mesh(
         {"face_landmarks_xyz": observation.points_xyz}
     )
+    texture_path = tmp_path / "face_texture.png"
 
-    scene = apply_face_texture(shell_mesh, observation)
-    shell = scene.geometry["skin_head_ears"]
-    face = scene.geometry["mediapipe_face"]
-
-    assert np.allclose(face.visual.uv, observation.normalized_xyz[:, :2])
-    assert np.all((face.visual.uv >= 0.0) & (face.visual.uv <= 1.0))
-    assert np.allclose(
-        face.vertices - observation.points_xyz,
-        np.tile([0.0, 0.0, 3.0], (len(face.vertices), 1)),
+    scene = apply_face_texture(
+        shell_mesh,
+        observation,
+        skin_rgb=[168, 120, 100],
+        texture_path=texture_path,
     )
-    assert "face_shell_blend" not in scene.geometry
-    assert sum(name.startswith("eye_cap") for name in scene.geometry) == 2
-    assert any(name.startswith("mouth_cap") for name in scene.geometry)
-    assert np.allclose(shell.visual.material.baseColorFactor[:3], [166, 92, 74])
-    for geometry in scene.geometry.values():
-        geometry_uvs = getattr(geometry.visual, "uv", None)
-        if geometry_uvs is not None:
-            assert np.all((geometry_uvs >= 0.0) & (geometry_uvs <= 1.0))
+    head = scene.geometry["head_skin"]
 
-    shell_triangles = shell.vertices[shell.faces]
-    face_oval = observation.points_xyz[np.asarray(FACE_OVAL_INDICES), :2]
-    trim_contour = face_oval
-    shell_centers = shell_triangles[:, :, :2].mean(axis=1)
-    in_front_face = (
-        (shell_triangles[:, :, 2].max(axis=1) > 10.0)
-        & _inside_polygon(shell_centers, trim_contour)
+    assert set(scene.geometry) == {"head_skin", "eyeballs"}
+    assert head.visual.material.baseColorTexture is not None
+    assert len(head.visual.uv) == len(head.vertices)
+    assert np.all((head.visual.uv > 0.0) & (head.visual.uv < 1.0))
+    assert texture_path.is_file()
+    texture = np.asarray(Image.open(texture_path))
+    assert texture.shape == (1024, 1024, 3)
+    assert np.allclose(texture[0, 0], [168, 120, 100])
+    front_indices = np.flatnonzero(
+        (shell_mesh.vertices[:, 2] > -15.0) & (np.abs(shell_mesh.vertices[:, 0]) < 80.0)
     )
-    assert not np.any(in_front_face)
-    assert np.any(shell_triangles[:, :, 2].max(axis=1) > 10.0)
+    top_index = int(front_indices[np.argmax(shell_mesh.vertices[front_indices, 1])])
+    bottom_index = int(front_indices[np.argmin(shell_mesh.vertices[front_indices, 1])])
+    image_uvs = _vertex_image_uvs(shell_mesh.vertices, observation)
+    forehead_pixel_y = image_uvs[top_index, 1] * 1024
+    chin_pixel_y = image_uvs[bottom_index, 1] * 1024
+    assert forehead_pixel_y < 1024 * 0.45
+    assert chin_pixel_y > 1024 * 0.55
+    skin_only = (shell_mesh.vertices[:, 2] < -35.0) | (np.abs(shell_mesh.vertices[:, 0]) > 90.0)
+    assert np.allclose(image_uvs[skin_only], [0.002, 0.002])
 
     glb_path = tmp_path / "textured_head.glb"
     scene.export(glb_path)
@@ -175,11 +160,9 @@ def test_face_texture_projects_photo_and_closes_feature_openings(tmp_path):
         for sampler in gltf["samplers"]
     )
     loaded = trimesh.load(glb_path, force="scene")
-    loaded_face = loaded.geometry["mediapipe_face"]
-    loaded_shell = loaded.geometry["skin_head_ears"]
-    assert loaded_face.visual.material.baseColorTexture is not None
-    assert np.allclose(loaded_face.visual.uv, observation.normalized_xyz[:, :2])
-    assert np.allclose(loaded_shell.visual.material.baseColorFactor[:3], [166, 92, 74])
+    assert set(loaded.geometry) == {"head_skin", "eyeballs"}
+    loaded_head = loaded.geometry["head_skin"]
+    assert loaded_head.visual.material.baseColorTexture is not None
 
 
 def test_neural_fallback_uses_detected_face_landmarks(tmp_path, monkeypatch):
@@ -201,8 +184,11 @@ def test_neural_fallback_uses_detected_face_landmarks(tmp_path, monkeypatch):
     assert result.point_count > 5000
     assert Path(result.mesh_glb_path).is_file()
     loaded = trimesh.load(result.mesh_glb_path, force="scene")
-    assert "mediapipe_face" in loaded.geometry
-    assert loaded.geometry["mediapipe_face"].visual.material.baseColorTexture is not None
+    assert {"head_skin", "eyeballs", "irises", "pupils", "hair_mesh"} <= set(loaded.geometry)
+    assert "mediapipe_face" not in loaded.geometry
+    assert loaded.geometry["head_skin"].visual.material.baseColorTexture is not None
+    assert (tmp_path / "face_texture.png").is_file()
+    assert (tmp_path / "appearance.json").is_file()
     exported = Path(result.mesh_glb_path).read_bytes()
     json_length, _ = struct.unpack_from("<II", exported, 12)
     gltf = json.loads(exported[20 : 20 + json_length].decode("utf-8").rstrip(" \0"))

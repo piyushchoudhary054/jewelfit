@@ -4,13 +4,16 @@ import React, { useEffect, useRef, useState } from "react";
 import TryOnCanvas, { CameraPreset, MetalFinish } from "@/components/TryOnCanvas";
 import {
   API_BASE,
+  AppearanceProfile,
   createAndRunSyntheticSession,
   EarAnchorsResponse,
   getJewelryAssets,
   getReconstructionJob,
+  getSessionAppearance,
   getSessionAnchors,
   JewelryAsset,
   ReconstructionJob,
+  updateSessionHairstyle,
   uploadScan,
 } from "@/lib/api";
 
@@ -42,6 +45,8 @@ export default function StudioPage() {
   const [target, setTarget] = useState<"lobe" | "helix">("lobe");
   const [jewelryAssets, setJewelryAssets] = useState<JewelryAsset[]>([]);
   const [selectedAssetId, setSelectedAssetId] = useState("");
+  const [appearance, setAppearance] = useState<AppearanceProfile | null>(null);
+  const [hairstyle, setHairstyle] = useState<"auto" | "short" | "long">("auto");
   const [metalFinish, setMetalFinish] = useState<MetalFinish>("yellow_gold");
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>("left_ear");
   const [offsetMm, setOffsetMm] = useState<[number, number, number]>([0, 0, 0]);
@@ -237,6 +242,7 @@ export default function StudioPage() {
       setSessionId(session.id);
       setHeadGlbUrl(`${API_BASE}/storage/runs/${session.id}/reconstructed.glb`);
       setAnchors(await getSessionAnchors(session.id));
+      setAppearance(await getSessionAppearance(session.id));
       setJobStatus("Synthetic reconstruction complete.");
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not run the synthetic scan.");
@@ -266,6 +272,12 @@ export default function StudioPage() {
       });
       setHeadGlbUrl(`${API_BASE}/storage/runs/${session.id}/reconstructed.glb`);
       setAnchors(await getSessionAnchors(session.id));
+      let profile = await getSessionAppearance(session.id);
+      if (hairstyle !== "auto") {
+        profile = await updateSessionHairstyle(session.id, hairstyle);
+        setHeadGlbUrl(`${API_BASE}/storage/runs/${session.id}/reconstructed.glb?v=${Date.now()}`);
+      }
+      setAppearance(profile);
       setJobStatus("Face reconstruction complete. Adjust the ear anchor if needed.");
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not reconstruct this upload.");
@@ -295,6 +307,19 @@ export default function StudioPage() {
     setTarget(nextTarget);
     const targetAsset = jewelryAssets.find((asset) => asset.anchor_target === nextTarget);
     if (targetAsset) setSelectedAssetId(targetAsset.id);
+  };
+
+  const handleHairstyleChange = async (value: "auto" | "short" | "long") => {
+    setHairstyle(value);
+    if (!sessionId) return;
+    setErrorMessage("");
+    try {
+      const profile = await updateSessionHairstyle(sessionId, value);
+      setAppearance(profile);
+      setHeadGlbUrl(`${API_BASE}/storage/runs/${sessionId}/reconstructed.glb?v=${Date.now()}`);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Could not update hairstyle.");
+    }
   };
 
   const activeAnchor = anchors?.ears?.[earSide]?.targets?.[target] ?? null;
@@ -445,6 +470,53 @@ export default function StudioPage() {
         />
 
         <aside style={{ background: "#161b22", padding: 16, borderRadius: 12, display: "flex", flexDirection: "column", gap: 14 }}>
+          {appearance && (
+            <section
+              aria-label="Detected appearance profile"
+              style={{ padding: 10, border: "1px solid #30363d", borderRadius: 8, fontSize: 12 }}
+            >
+              <strong>Detected Profile</strong>
+              <div style={{ marginTop: 6 }}>Face Type: {appearance.face_type}</div>
+              <div style={{ display: "flex", alignItems: "center", gap: 7, marginTop: 5 }}>
+                Skin Tone:
+                <span
+                  aria-label={`Skin tone ${appearance.skin_hex}`}
+                  style={{
+                    width: 18,
+                    height: 18,
+                    borderRadius: "50%",
+                    background: appearance.skin_hex,
+                    border: "1px solid #94a3b8",
+                  }}
+                />
+                {appearance.skin_hex}
+              </div>
+              <div style={{ marginTop: 5 }}>Detected Hair: {appearance.hair_length}</div>
+            </section>
+          )}
+
+          <div>
+            <label htmlFor="hairstyle" style={{ fontSize: 12, color: "#94a3b8" }}>
+              Hairstyle
+            </label>
+            <select
+              id="hairstyle"
+              value={hairstyle}
+              onChange={(event) => {
+                const value = event.target.value;
+                if (value === "auto" || value === "short" || value === "long") {
+                  void handleHairstyleChange(value);
+                }
+              }}
+              disabled={!sessionId || loading}
+              style={{ width: "100%", marginTop: 6, padding: 6 }}
+            >
+              <option value="auto">Auto</option>
+              <option value="short">Short Smart</option>
+              <option value="long">Long Hair</option>
+            </select>
+          </div>
+
           <div>
             <label style={{ fontSize: 12, color: "#94a3b8" }}>Ear Side &amp; Target</label>
             <div style={{ display: "flex", gap: 8, marginTop: 6 }}>

@@ -146,6 +146,15 @@ def detect_face_observation(
         for image_path in image_paths:
             with Image.open(image_path) as image:
                 rgb = np.asarray(image.convert("RGB"))
+            gray = rgb.astype(np.float32).mean(axis=2)
+            laplacian = (
+                np.roll(gray, 1, axis=0)
+                + np.roll(gray, -1, axis=0)
+                + np.roll(gray, 1, axis=1)
+                + np.roll(gray, -1, axis=1)
+                - 4.0 * gray
+            )
+            sharpness = float(np.var(laplacian[1:-1, 1:-1]))
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             result = landmarker.detect(mp_image)
             if not result.face_landmarks:
@@ -176,15 +185,17 @@ def detect_face_observation(
                 1e-6,
             )
             frontal_score = eye_distance_px / face_width_px
-            if frontal_score <= best_score:
+            sharpness_score = sharpness / (sharpness + 500.0)
+            frame_score = frontal_score * (0.65 + 0.35 * sharpness_score)
+            if frame_score <= best_score:
                 continue
 
             scale = 63.0 / eye_distance_px
             relative = np.empty_like(coordinates)
             relative[:, 0] = (coordinates[:, 0] - eye_center[0]) * width * scale
-            relative[:, 1] = (eye_center[1] - coordinates[:, 1]) * height * scale + 23.0
+            relative[:, 1] = (eye_center[1] - coordinates[:, 1]) * height * scale
             relative[:, 2] = -(coordinates[:, 2] - eye_center[2]) * width * scale
-            best_score = frontal_score
+            best_score = frame_score
             best_observation = FaceLandmarkObservation(
                 image_path=image_path,
                 points_xyz=relative,

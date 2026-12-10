@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+import pytest
+
+from pipeline.landmarks.appearance_analyzer import _face_type, analyze_appearance
+from pipeline.landmarks.face_mesh import FaceLandmarkObservation
+
+
+def _observation(image_path):
+    landmarks = np.full((478, 3), 0.5, dtype=np.float64)
+    landmarks[:, 2] = 0.0
+    landmarks[10, :2] = [0.5, 0.18]
+    landmarks[152, :2] = [0.5, 0.82]
+    landmarks[127, :2] = [0.27, 0.30]
+    landmarks[356, :2] = [0.73, 0.30]
+    landmarks[234, :2] = [0.25, 0.49]
+    landmarks[454, :2] = [0.75, 0.49]
+    landmarks[172, :2] = [0.34, 0.68]
+    landmarks[397, :2] = [0.66, 0.68]
+    landmarks[50, :2] = [0.37, 0.53]
+    landmarks[280, :2] = [0.63, 0.53]
+    landmarks[6, :2] = [0.50, 0.45]
+    landmarks[9, :2] = [0.50, 0.25]
+    return FaceLandmarkObservation(
+        image_path=image_path,
+        points_xyz=np.column_stack(
+            ((landmarks[:, 0] - 0.5) * 100, (0.5 - landmarks[:, 1]) * 100, landmarks[:, 2])
+        ),
+        normalized_xyz=landmarks,
+        triangles=np.zeros((0, 3), dtype=np.int32),
+        eye_center_px=(256.0, 256.0),
+        pixels_per_mm_x=1.0,
+        pixels_per_mm_y=1.0,
+    )
+
+
+def test_appearance_detects_face_shape_skin_tone_and_long_hair(tmp_path):
+    image = Image.new("RGB", (512, 512), (220, 220, 220))
+    draw = ImageDraw.Draw(image)
+    dark_hair = (48, 34, 27)
+    draw.rectangle((196, 0, 316, 78), fill=dark_hair)
+    draw.rectangle((78, 260, 132, 445), fill=dark_hair)
+    draw.rectangle((380, 260, 434, 445), fill=dark_hair)
+    skin = (190, 132, 103)
+    for point in ((0.37, 0.53), (0.63, 0.53), (0.5, 0.45), (0.5, 0.235)):
+        x, y = round(point[0] * 512), round(point[1] * 512)
+        draw.rectangle((x - 10, y - 10, x + 10, y + 10), fill=skin)
+    path = tmp_path / "appearance.png"
+    image.save(path)
+
+    profile = analyze_appearance(_observation(path))
+
+    assert profile["face_type"] == "heart"
+    assert profile["skin_rgb"] == list(skin)
+    assert profile["skin_hex"] == "#be8467"
+    assert profile["hair_length"] == "long"
+    assert profile["hair_color_rgb"] == list(dark_hair)
+
+
+@pytest.mark.parametrize(
+    ("height", "forehead", "jaw", "expected"),
+    [
+        (0.59, 0.46, 0.45, "round"),
+        (0.68, 0.46, 0.46, "square"),
+        (0.80, 0.46, 0.40, "oblong"),
+        (0.68, 0.46, 0.40, "oval"),
+        (0.64, 0.46, 0.32, "heart"),
+    ],
+)
+def test_face_type_categories(height, forehead, jaw, expected):
+    landmarks = np.full((478, 3), 0.5, dtype=np.float64)
+    landmarks[10, 1] = 0.1
+    landmarks[152, 1] = 0.1 + height
+    landmarks[127, 0] = 0.5 - forehead / 2
+    landmarks[356, 0] = 0.5 + forehead / 2
+    landmarks[234, 0] = 0.25
+    landmarks[454, 0] = 0.75
+    landmarks[172, 0] = 0.5 - jaw / 2
+    landmarks[397, 0] = 0.5 + jaw / 2
+
+    face_type, _ = _face_type(landmarks)
+
+    assert face_type == expected
+
+
+def test_appearance_defaults_to_short_hair_when_side_regions_are_clear(tmp_path):
+    image = Image.new("RGB", (512, 512), (220, 220, 220))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((196, 0, 316, 78), fill=(48, 34, 27))
+    path = tmp_path / "short.png"
+    image.save(path)
+
+    profile = analyze_appearance(_observation(path))
+
+    assert profile["hair_length"] == "short"

@@ -159,9 +159,18 @@ export default function TryOnCanvas({
               material.map.needsUpdate = true;
             }
             material.flatShading = false;
-            material.roughness = 0.88;
-            material.metalness = 0.0;
-            material.envMapIntensity = 0.2;
+            if (child.name === "head_skin") {
+              material.roughness = 0.86;
+              material.metalness = 0.0;
+              material.envMapIntensity = 0.18;
+            } else if (child.name === "hair_mesh") {
+              material.roughness = 0.58;
+              material.metalness = 0.0;
+              material.envMapIntensity = 0.18;
+            } else if (child.name === "eyeballs") {
+              material.roughness = 0.32;
+              material.metalness = 0.0;
+            }
             material.needsUpdate = true;
           }
         });
@@ -266,7 +275,13 @@ export default function TryOnCanvas({
     );
     const raycaster = new THREE.Raycaster();
     raycaster.setFromCamera(ndc, cameraRef.current);
-    const hits = raycaster.intersectObjects(headGroupRef.current.children, true);
+    const skinMeshes: THREE.Mesh[] = [];
+    headGroupRef.current.traverse((child) => {
+      if (child instanceof THREE.Mesh && child.name === "head_skin") {
+        skinMeshes.push(child);
+      }
+    });
+    const hits = raycaster.intersectObjects(skinMeshes, false);
     if (hits.length > 0) {
       const p = hits[0].point;
       onPickPoint([Number(p.x.toFixed(2)), Number(p.y.toFixed(2)), Number(p.z.toFixed(2))]);

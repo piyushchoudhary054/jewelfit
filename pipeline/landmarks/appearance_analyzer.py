@@ -1,0 +1,186 @@
+"""Lightweight face, complexion, and hair appearance estimates."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+from numpy.typing import NDArray
+from PIL import Image
+
+from pipeline.landmarks.face_mesh import FaceLandmarkObservation
+
+
+_DEFAULT_SKIN = [184, 137, 112]
+_DEFAULT_HAIR = [48, 34, 27]
+
+
+def _hex(rgb: list[int]) -> str:
+    return "#{:02x}{:02x}{:02x}".format(*rgb)
+
+
+def default_appearance() -> dict:
+    return {
+        "face_type": "oval",
+        "face_ratios": {},
+        "skin_rgb": _DEFAULT_SKIN.copy(),
+        "skin_hex": _hex(_DEFAULT_SKIN),
+        "hair_length": "short",
+        "hair_color_rgb": _DEFAULT_HAIR.copy(),
+        "hair_color_hex": _hex(_DEFAULT_HAIR),
+        "hairstyle_selection": "auto",
+        "applied_hair_length": "short",
+    }
+
+
+def _patch(
+    pixels: NDArray[np.uint8],
+    point: NDArray[np.float64],
+    radius: int,
+) -> NDArray[np.uint8]:
+    height, width = pixels.shape[:2]
+    x = int(np.clip(round(float(point[0]) * width), 0, width - 1))
+    y = int(np.clip(round(float(point[1]) * height), 0, height - 1))
+    patch = pixels[
+        max(0, y - radius) : min(height, y + radius + 1),
+        max(0, x - radius) : min(width, x + radius + 1),
+    ].reshape(-1, 3)
+    if not len(patch):
+        return np.empty((0, 3), dtype=np.uint8)
+    luminance = patch @ np.asarray([0.2126, 0.7152, 0.0722])
+    lower, upper = np.quantile(luminance, [0.1, 0.9])
+    usable = patch[(luminance >= max(18.0, lower)) & (luminance <= min(242.0, upper))]
+    return usable if len(usable) >= 5 else patch
+
+
+def _face_type(landmarks: NDArray[np.float64]) -> tuple[str, dict[str, float]]:
+    forehead = float(np.linalg.norm(landmarks[127, :2] - landmarks[356, :2]))
+    cheek = float(np.linalg.norm(landmarks[234, :2] - landmarks[454, :2]))
+    jaw = float(np.linalg.norm(landmarks[172, :2] - landmarks[397, :2]))
+    height = float(np.linalg.norm(landmarks[10, :2] - landmarks[152, :2]))
+    if min(forehead, cheek, jaw, height) <= 1e-6:
+        raise ValueError("Face-shape classification requires non-degenerate face landmarks.")
+
+    forehead_ratio = forehead / cheek
+    jaw_ratio = jaw / cheek
+    height_ratio = height / cheek
+    if height_ratio >= 1.55:
+        label = "oblong"
+    elif jaw_ratio < 0.72 and forehead_ratio >= 0.9:
+        label = "heart"
+    elif height_ratio <= 1.22 and jaw_ratio >= 0.82:
+        label = "round"
+    elif jaw_ratio >= 0.9 and forehead_ratio >= 0.9 and height_ratio < 1.48:
+        label = "square"
+    else:
+        label = "oval"
+    return label, {
+        "forehead_to_cheek": round(forehead_ratio, 4),
+        "jaw_to_cheek": round(jaw_ratio, 4),
+        "height_to_cheek": round(height_ratio, 4),
+    }
+
+
+def _sample_skin(
+    pixels: NDArray[np.uint8],
+    landmarks: NDArray[np.float64],
+    face_height_px: float,
+) -> NDArray[np.uint8]:
+    radius = max(2, round(face_height_px * 0.018))
+    forehead = landmarks[10].copy()
+    forehead[1] += 0.055
+    samples = [
+        _patch(pixels, landmarks[index], radius)
+        for index in (50, 280, 6)
+    ]
+    samples.append(_patch(pixels, forehead, radius))
+    valid = [sample for sample in samples if len(sample)]
+    if not valid:
+        raise ValueError("Could not sample skin pixels around the detected face.")
+    return np.rint(np.median(np.concatenate(valid, axis=0), axis=0)).clip(0, 255).astype(np.uint8)
+
+
+def _sample_hair_and_length(
+    pixels: NDArray[np.uint8],
+    landmarks: NDArray[np.float64],
+    skin_rgb: NDArray[np.uint8],
+) -> tuple[list[int], str]:
+    height, width = pixels.shape[:2]
+    face_width = max(abs(float(landmarks[234, 0] - landmarks[454, 0])) * width, 1.0)
+    face_height = max(abs(float(landmarks[10, 1] - landmarks[152, 1])) * height, 1.0)
+    forehead_y = float(landmarks[10, 1]) * height
+    center_x = (float(landmarks[234, 0]) + float(landmarks[454, 0])) * width * 0.5
+    crown_y0 = max(0, int(forehead_y - 0.34 * face_height))
+    crown_y1 = max(crown_y0 + 1, int(forehead_y - 0.04 * face_height))
+    crown_x0 = max(0, int(center_x - face_width * 0.23))
+    crown_x1 = min(width, int(center_x + face_width * 0.23))
+    crown = pixels[crown_y0:crown_y1, crown_x0:crown_x1].reshape(-1, 3)
+    if len(crown):
+        luminance = crown @ np.asarray([0.2126, 0.7152, 0.0722])
+        hair_pixels = crown[(luminance > 10.0) & (luminance < 238.0)]
+        if not len(hair_pixels):
+            hair_pixels = crown
+        hair_rgb = np.rint(np.median(hair_pixels, axis=0)).clip(0, 255).astype(np.uint8)
+    else:
+        hair_rgb = np.asarray(_DEFAULT_HAIR, dtype=np.uint8)
+
+    skin_luminance = float(skin_rgb @ np.asarray([0.2126, 0.7152, 0.0722]))
+    hair_luminance = float(hair_rgb @ np.asarray([0.2126, 0.7152, 0.0722]))
+    if hair_luminance > max(skin_luminance * 1.35, 205.0):
+        hair_rgb = np.asarray(_DEFAULT_HAIR, dtype=np.uint8)
+        hair_luminance = float(hair_rgb @ np.asarray([0.2126, 0.7152, 0.0722]))
+    side_spans: list[float] = []
+    for landmark_index, sign in ((234, -1.0), (454, 1.0)):
+        edge_x = float(landmarks[landmark_index, 0]) * width
+        x0 = int(np.clip(edge_x + sign * face_width * 0.18 - face_width * 0.04, 0, width - 1))
+        x1 = int(np.clip(edge_x + sign * face_width * 0.02 + face_width * 0.04, 0, width))
+        y0 = int(np.clip(float(landmarks[landmark_index, 1]) * height, 0, height - 1))
+        y1 = int(np.clip(float(landmarks[152, 1]) * height + face_height * 0.34, y0 + 1, height))
+        region = pixels[y0:y1, min(x0, x1) : max(x0, x1)]
+        if region.size == 0:
+            side_spans.append(0.0)
+            continue
+        candidate = (
+            np.linalg.norm(region.astype(np.float32) - hair_rgb.astype(np.float32), axis=2) < 68.0
+        )
+        if abs(hair_luminance - skin_luminance) < 24.0:
+            candidate |= (
+                region @ np.asarray([0.2126, 0.7152, 0.0722])
+            ) < skin_luminance * 0.68
+        rows = np.flatnonzero(candidate.any(axis=1))
+        if len(rows) < max(4, int(region.shape[0] * 0.12)):
+            side_spans.append(0.0)
+        else:
+            side_spans.append(float(rows[-1] - rows[0] + 1) / face_height)
+    hair_length = "long" if max(side_spans, default=0.0) >= 0.22 else "short"
+    return hair_rgb.astype(int).tolist(), hair_length
+
+
+def analyze_appearance(observation: FaceLandmarkObservation) -> dict:
+    landmarks = np.asarray(observation.normalized_xyz, dtype=np.float64)
+    if landmarks.shape != (478, 3) or not np.isfinite(landmarks).all():
+        raise ValueError("Appearance analysis requires 478 finite MediaPipe landmarks.")
+    with Image.open(observation.image_path) as image:
+        pixels = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    face_type, ratios = _face_type(landmarks)
+    face_height_px = abs(float(landmarks[10, 1] - landmarks[152, 1])) * pixels.shape[0]
+    skin_rgb = _sample_skin(pixels, landmarks, face_height_px)
+    hair_rgb, hair_length = _sample_hair_and_length(pixels, landmarks, skin_rgb)
+    skin = skin_rgb.astype(int).tolist()
+    return {
+        "face_type": face_type,
+        "face_ratios": ratios,
+        "skin_rgb": skin,
+        "skin_hex": _hex(skin),
+        "hair_length": hair_length,
+        "hair_color_rgb": hair_rgb,
+        "hair_color_hex": _hex(hair_rgb),
+        "hairstyle_selection": "auto",
+        "applied_hair_length": hair_length,
+    }
+
+
+def save_appearance(appearance: dict, output_path: Path) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(appearance, indent=2), encoding="utf-8")

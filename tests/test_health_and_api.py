@@ -5,6 +5,7 @@ from pathlib import Path
 
 from PIL import Image
 from fastapi.testclient import TestClient
+import trimesh
 from backend.app.main import app
 
 
@@ -110,3 +111,33 @@ def test_health_and_session_lifecycle(tmp_path, monkeypatch):
         anchors = a_res.json()
         assert "left" in anchors["ears"]
         assert "lobe" in anchors["ears"]["left"]["targets"]
+
+        appearance_res = client.get(f"/api/v1/sessions/{session_id}/appearance")
+        assert appearance_res.status_code == 200
+        appearance = appearance_res.json()
+        assert appearance["face_type"] in {"oval", "round", "square", "heart", "oblong"}
+        assert len(appearance["skin_rgb"]) == 3
+        assert appearance["hair_length"] in {"short", "long"}
+
+        avatar_path = tmp_path / "runs" / session_id / "reconstructed.glb"
+        avatar = trimesh.load(avatar_path, force="scene")
+        assert {"head_skin", "eyeballs", "irises", "pupils", "hair_mesh"} <= set(avatar.geometry)
+        assert "mediapipe_face" not in avatar.geometry
+
+        hairstyle_res = client.post(
+            f"/api/v1/sessions/{session_id}/hairstyle",
+            json={"hairstyle": "long"},
+        )
+        assert hairstyle_res.status_code == 200
+        assert hairstyle_res.json()["hairstyle_selection"] == "long"
+        assert hairstyle_res.json()["applied_hair_length"] == "long"
+        updated_avatar = trimesh.load(avatar_path, force="scene")
+        assert len(updated_avatar.geometry["hair_mesh"].faces) > len(avatar.geometry["hair_mesh"].faces)
+
+        manual_position = [-72.1, -40.0, -74.0]
+        manual_res = client.post(
+            f"/api/v1/sessions/{session_id}/anchors",
+            json={"left": {"lobe_tip": {"position_xyz": manual_position}}},
+        )
+        assert manual_res.status_code == 200
+        assert manual_res.json()["ears"]["left"]["targets"]["lobe"]["position_xyz"] == manual_position

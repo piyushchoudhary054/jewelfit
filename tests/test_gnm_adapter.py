@@ -6,11 +6,11 @@ import pytest
 from pipeline.templates.gnm_adapter import (
     DEFAULT_MODEL_PATH,
     GNM_V3_EAR_VERTEX_INDICES,
+    GnmTemplateAdapter,
     GNMHeadAdapter,
-    FACE_OVAL_INDICES,
-    _points_inside_polygon,
     _fit_similarity,
 )
+from pipeline.templates.hair_builder import build_hair_mesh
 
 
 def test_fit_similarity_recovers_scale_rotation_and_translation():
@@ -43,12 +43,12 @@ def test_fit_similarity_recovers_scale_rotation_and_translation():
 
 def test_gnm_adapter_requires_a_local_model(tmp_path):
     with pytest.raises(FileNotFoundError, match="GNM Head model not found"):
-        GNMHeadAdapter(tmp_path / "missing.npz")
+        GnmTemplateAdapter(tmp_path / "missing.npz")
 
 
 @pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
 def test_gnm_head_loads_verified_ear_vertices_and_metric_frames():
-    template = GNMHeadAdapter()
+    template = GnmTemplateAdapter()
     anchors = template.default_ear_landmarks()
 
     assert template.template_name == "google_gnm_head_v3"
@@ -70,13 +70,7 @@ def test_gnm_head_loads_verified_ear_vertices_and_metric_frames():
         },
     }
     for side in ("left", "right"):
-        assert set(anchors[side]) == {
-            "lobe_tip",
-            "tragus",
-            "helix_apex",
-            "antihelix",
-            "concha_center",
-        }
+        assert {"lobe_tip", "tragus", "helix_apex", "concha_center"} <= set(anchors[side])
         for landmark in anchors[side].values():
             normal = np.asarray(landmark["normal_xyz"])
             up = np.asarray(landmark["up_xyz"])
@@ -91,8 +85,8 @@ def test_gnm_head_loads_verified_ear_vertices_and_metric_frames():
 
 
 @pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
-def test_gnm_head_fits_mediapipe_landmarks_and_trims_front_face():
-    template = GNMHeadAdapter()
+def test_gnm_head_fits_mediapipe_landmarks_as_one_skin_surface():
+    template = GnmTemplateAdapter()
     angles = np.linspace(0.0, 2.0 * np.pi, 478, endpoint=False)
     landmarks = np.column_stack(
         (
@@ -107,16 +101,70 @@ def test_gnm_head_fits_mediapipe_landmarks_and_trims_front_face():
     mesh = template.generate_mesh({"face_landmarks_xyz": landmarks})
 
     assert len(mesh.vertices) > 5000
-    assert len(mesh.faces) > 10000
+    assert len(mesh.faces) > 20000
     assert np.isfinite(mesh.vertices).all()
     assert mesh.bounds[0, 0] < 0.0 < mesh.bounds[1, 0]
     assert np.all(np.ptp(mesh.vertices, axis=0) > 200.0)
-    triangles = mesh.vertices[mesh.faces]
-    inside_face = _points_inside_polygon(
-        triangles[:, :, :2].mean(axis=1),
-        landmarks[np.asarray(FACE_OVAL_INDICES), :2],
-    )
-    assert not np.any((triangles[:, :, 2].max(axis=1) > 10.0) & inside_face)
+
+
+@pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
+def test_gnm_ear_anchors_are_snapped_to_the_reconstructed_surface():
+    template = GnmTemplateAdapter()
+    mesh = template.generate_mesh()
+    anchors = template.ear_landmarks_for_mesh(mesh, offset_mm=0.3)
+
+    for side in ("left", "right"):
+        for anchor in anchors[side].values():
+            index = anchor["surface_vertex_index"]
+            surface_vertex = mesh.vertices[index]
+            offset_position = np.asarray(anchor["position_xyz"])
+            assert np.linalg.norm(offset_position - surface_vertex) == pytest.approx(0.3, abs=1e-3)
+            assert np.linalg.norm(anchor["normal_xyz"]) == pytest.approx(1.0, abs=1e-4)
+            assert np.linalg.norm(anchor["up_xyz"]) == pytest.approx(1.0, abs=1e-4)
+            assert abs(float(np.dot(anchor["normal_xyz"], anchor["up_xyz"]))) < 1e-4
+
+
+@pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
+def test_solved_ear_anchors_remain_within_one_mm_of_exported_head_surface(tmp_path):
+    import trimesh
+    from pipeline.landmarks.ear_anchors import solve_ear_anchors
+
+    template = GnmTemplateAdapter()
+    head = template.generate_mesh()
+    scene = trimesh.Scene()
+    scene.add_geometry(head, node_name="head_skin", geom_name="head_skin")
+    scene.export(tmp_path / "reconstructed.glb")
+    anchors = solve_ear_anchors(tmp_path)
+    loaded = trimesh.load(tmp_path / "reconstructed.glb", force="scene")
+    exported_head = loaded.geometry["head_skin"]
+
+    for side in ("left", "right"):
+        for landmark in anchors["ears"][side]["landmarks"].values():
+            point = np.asarray(landmark["position_xyz"])
+            distance = np.linalg.norm(exported_head.vertices - point, axis=1).min()
+            assert distance < 1.0
+
+
+@pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
+def test_gnm_builds_short_and_ear_clear_long_hair():
+    template = GnmTemplateAdapter()
+    head = template.generate_mesh()
+
+    short = build_hair_mesh(head, "short", [45, 32, 25])
+    long = build_hair_mesh(head, "long", [45, 32, 25])
+
+    assert len(short.faces) > 100
+    assert len(long.faces) > len(short.faces)
+    centers = long.triangles_center
+    tucked_locks = centers[(np.abs(centers[:, 0]) > 80) & (centers[:, 1] < 15)]
+    assert len(tucked_locks) > 0
+    ear_front = centers[
+        (np.abs(centers[:, 0]) > 56)
+        & (centers[:, 1] > -45)
+        & (centers[:, 1] < 30)
+        & (centers[:, 2] > -75)
+    ]
+    assert len(ear_front) == 0
 
 
 @pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")

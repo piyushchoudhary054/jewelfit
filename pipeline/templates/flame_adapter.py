@@ -10,7 +10,7 @@ from pathlib import Path
 import trimesh
 
 from pipeline.templates.base import HeadEarTemplateInterface
-from pipeline.templates.gnm_adapter import GNMHeadAdapter
+from pipeline.templates.gnm_adapter import GnmTemplateAdapter
 from pipeline.templates.parametric_proxy import ParametricHeadEarProxy
 
 
@@ -44,8 +44,8 @@ class FlameTemplateAdapter(HeadEarTemplateInterface):
 
 
 def get_active_template() -> HeadEarTemplateInterface:
-    if GNMHeadAdapter.is_installed():
-        return GNMHeadAdapter()
+    if GnmTemplateAdapter.is_installed():
+        return GnmTemplateAdapter()
     if FlameTemplateAdapter.is_installed():
         return FlameTemplateAdapter()
     return ParametricHeadEarProxy()

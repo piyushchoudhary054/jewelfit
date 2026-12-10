@@ -62,3 +62,7 @@ class AssetOut(BaseModel):
 class AnchorUpdateIn(BaseModel):
     left: dict | None = None
     right: dict | None = None
+
+
+class HairstyleUpdateIn(BaseModel):
+    hairstyle: str = Field(..., pattern="^(auto|short|long)$")

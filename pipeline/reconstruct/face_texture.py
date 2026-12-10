@@ -1,4 +1,4 @@
-"""Build a photo-textured MediaPipe face joined to a skin-toned head shell."""
+"""Project one captured face texture onto the unified reconstructed head mesh."""
 
 from __future__ import annotations
 
@@ -10,16 +10,16 @@ import uuid
 
 import numpy as np
 from numpy.typing import NDArray
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter
 import trimesh
 
 from pipeline.landmarks.face_mesh import FACE_OVAL_INDICES, FaceLandmarkObservation
 
 
-SKIN_SAMPLE_INDICES = (50, 280, 6)
+TEXTURE_SIZE = 1024
+CLAMP_TO_EDGE = 33071
 GLB_MAGIC = b"glTF"
 JSON_CHUNK_TYPE = 0x4E4F534A
-CLAMP_TO_EDGE = 33071
 
 
 def _sample_skin_tone(
@@ -28,161 +28,245 @@ def _sample_skin_tone(
 ) -> NDArray[np.uint8]:
     pixels = np.asarray(image.convert("RGB"), dtype=np.uint8)
     height, width = pixels.shape[:2]
-    radius = max(2, round(min(width, height) * 0.006))
-    samples: list[NDArray[np.float64]] = []
-    for index in SKIN_SAMPLE_INDICES:
-        x = int(np.clip(landmarks[index, 0] * width, 0, width - 1))
-        y = int(np.clip(landmarks[index, 1] * height, 0, height - 1))
+    radius = max(2, round(min(width, height) * 0.012))
+    samples = []
+    forehead = landmarks[10].copy()
+    forehead[1] += 0.04
+    for point in (landmarks[50], landmarks[280], landmarks[6], forehead):
+        x = int(np.clip(point[0] * width, 0, width - 1))
+        y = int(np.clip(point[1] * height, 0, height - 1))
         patch = pixels[
             max(0, y - radius) : min(height, y + radius + 1),
             max(0, x - radius) : min(width, x + radius + 1),
-        ]
-        if patch.size:
-            samples.append(np.median(patch.reshape(-1, 3), axis=0))
+        ].reshape(-1, 3)
+        if len(patch):
+            luminance = patch @ np.asarray([0.2126, 0.7152, 0.0722])
+            low, high = np.quantile(luminance, [0.1, 0.9])
+            usable = patch[(luminance >= max(18.0, low)) & (luminance <= min(242.0, high))]
+            samples.append(usable if len(usable) else patch)
     if not samples:
         raise ValueError("Could not sample a skin tone from the detected face.")
-    median = np.median(np.asarray(samples), axis=0)
-    return np.rint(median * 0.92).clip(0, 255).astype(np.uint8)
+    return np.rint(np.median(np.concatenate(samples), axis=0)).clip(0, 255).astype(np.uint8)
 
 
-def _triangle_boundary_loops(faces: NDArray[np.int64]) -> list[NDArray[np.int64]]:
-    edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
-    unique_edges, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
-    boundary_edges = unique_edges[counts == 1]
-    adjacency: dict[int, set[int]] = {}
-    for first, second in boundary_edges:
-        adjacency.setdefault(int(first), set()).add(int(second))
-        adjacency.setdefault(int(second), set()).add(int(first))
-    if any(len(neighbors) != 2 for neighbors in adjacency.values()):
-        raise ValueError("MediaPipe face mesh contains an open or branching boundary.")
-
-    loops: list[NDArray[np.int64]] = []
-    unvisited = set(adjacency)
-    while unvisited:
-        start = min(unvisited)
-        loop = [start]
-        previous = -1
-        current = start
-        while True:
-            following = next(
-                neighbor
-                for neighbor in adjacency[current]
-                if neighbor != previous
-            )
-            if following == start:
-                break
-            if following in loop:
-                raise ValueError("MediaPipe face mesh boundary self-intersects.")
-            loop.append(following)
-            previous, current = current, following
-        unvisited.difference_update(loop)
-        loops.append(np.asarray(loop, dtype=np.int64))
-    return loops
-
-
-def _add_feature_caps(
-    scene: trimesh.Scene,
-    vertices: NDArray[np.float64],
-    faces: NDArray[np.int64],
-    uvs: NDArray[np.float64],
-    material: trimesh.visual.material.PBRMaterial,
-) -> None:
-    loops = _triangle_boundary_loops(faces)
-    outer_boundary = next(
-        (loop for loop in loops if set(loop.tolist()) == set(FACE_OVAL_INDICES)),
-        max(loops, key=len),
+def _upright_image_uvs(
+    image_uvs: NDArray[np.float64],
+    top_index: int,
+    bottom_index: int,
+) -> tuple[NDArray[np.float64], bool]:
+    top_y = float(image_uvs[top_index, 1])
+    bottom_y = float(image_uvs[bottom_index, 1])
+    if top_y < 0.45 and bottom_y > 0.55:
+        return image_uvs, False
+    if top_y > 0.55 and bottom_y < 0.45:
+        corrected = image_uvs.copy()
+        corrected[:, 1] = 1.0 - corrected[:, 1]
+        corrected_top = float(corrected[top_index, 1])
+        corrected_bottom = float(corrected[bottom_index, 1])
+        if corrected_top < 0.45 and corrected_bottom > 0.55:
+            return corrected, True
+    raise ValueError(
+        "Face texture orientation check failed: forehead must map above chin."
     )
-    for cap_index, loop in enumerate(loop for loop in loops if not np.array_equal(loop, outer_boundary)):
-        cap_boundary = vertices[loop].copy()
-        cap_boundary[:, 2] -= 2.0
-        center = cap_boundary.mean(axis=0)
-        cap_vertices = np.vstack((cap_boundary, center))
-        center_index = len(loop)
-        cap_faces = np.asarray(
-            [
-                (index, (index + 1) % len(loop), center_index)
-                for index in range(len(loop))
-            ],
-            dtype=np.int64,
+
+
+def _vertex_image_uvs(
+    vertices: NDArray[np.float64],
+    observation: FaceLandmarkObservation,
+) -> NDArray[np.float64]:
+    points = np.asarray(observation.points_xyz, dtype=np.float64)
+    photo_uvs = np.asarray(observation.normalized_xyz[:, :2], dtype=np.float64)
+    design = np.column_stack((points, np.ones(len(points), dtype=np.float64)))
+    projection, _, rank, _ = np.linalg.lstsq(design, photo_uvs, rcond=None)
+    if rank < 4:
+        raise ValueError("Face texture projection has insufficient 3D landmark variation.")
+    front_face = (vertices[:, 2] > -15.0) & (np.abs(vertices[:, 0]) < 80.0)
+    if np.count_nonzero(front_face) < 10:
+        raise ValueError("Reconstructed head has too few front-facing vertices for UV checks.")
+    front_indices = np.flatnonzero(front_face)
+    top_index = int(front_indices[np.argmax(vertices[front_indices, 1])])
+    bottom_index = int(front_indices[np.argmin(vertices[front_indices, 1])])
+    projected = np.column_stack((vertices, np.ones(len(vertices)))) @ projection
+    _, was_flipped = _upright_image_uvs(projected, top_index, bottom_index)
+    if was_flipped:
+        projected[:, 1] = 1.0 - projected[:, 1]
+    skin_only = (vertices[:, 2] < -35.0) | (np.abs(vertices[:, 0]) > 90.0)
+    projected[skin_only] = [0.002, 0.002]
+    return np.clip(projected, 0.0, 1.0)
+
+
+def _feature_fill(
+    texture: NDArray[np.uint8],
+    landmarks: NDArray[np.float64],
+    skin_rgb: NDArray[np.uint8],
+) -> None:
+    image = Image.fromarray(texture, mode="RGB")
+    draw = ImageDraw.Draw(image)
+    scale = TEXTURE_SIZE
+    eyes = (
+        (33, 160, 158, 133, 153, 144),
+        (362, 385, 387, 263, 373, 380),
+    )
+    eyelid = tuple(int(value) for value in (skin_rgb.astype(float) * [1.035, 1.025, 1.01]).clip(0, 255))
+    for contour in eyes:
+        draw.polygon(
+            [(int(landmarks[index, 0] * scale), int(landmarks[index, 1] * scale)) for index in contour],
+            fill=eyelid,
         )
-        cap_mesh = trimesh.Trimesh(
-            vertices=cap_vertices,
-            faces=cap_faces,
-            process=False,
-        )
-        if np.mean(cap_mesh.face_normals[:, 2]) < 0.0:
-            cap_mesh.invert()
-        cap_uvs = np.vstack((uvs[loop], uvs[loop].mean(axis=0)))
-        cap_mesh.visual = trimesh.visual.texture.TextureVisuals(
-            uv=np.clip(cap_uvs, 0.0, 1.0),
-            material=material,
-        )
-        if len(loop) == 20:
-            name = "mouth_cap"
-        else:
-            name = "eye_cap"
-        scene.add_geometry(cap_mesh, node_name=name, geom_name=f"{name}_{cap_index}")
+    inner_mouth = (78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308)
+    lip_tone = tuple(
+        int(value)
+        for value in (skin_rgb.astype(float) * [0.82, 0.58, 0.56]).clip(0, 255)
+    )
+    draw.polygon(
+        [(int(landmarks[index, 0] * scale), int(landmarks[index, 1] * scale)) for index in inner_mouth],
+        fill=lip_tone,
+    )
+    texture[:] = np.asarray(image)
+
+
+def _full_head_texture(
+    source: Image.Image,
+    landmarks: NDArray[np.float64],
+    skin_rgb: NDArray[np.uint8],
+) -> Image.Image:
+    base = np.empty((TEXTURE_SIZE, TEXTURE_SIZE, 3), dtype=np.uint8)
+    base[:] = skin_rgb
+    photo = np.asarray(source.convert("RGB").resize((TEXTURE_SIZE, TEXTURE_SIZE)), dtype=np.uint8)
+
+    mask = Image.new("L", (TEXTURE_SIZE, TEXTURE_SIZE), 0)
+    draw = ImageDraw.Draw(mask)
+    polygon = [
+        (int(np.clip(landmarks[index, 0], 0.0, 1.0) * (TEXTURE_SIZE - 1)),
+         int(np.clip(landmarks[index, 1], 0.0, 1.0) * (TEXTURE_SIZE - 1)))
+        for index in FACE_OVAL_INDICES
+    ]
+    draw.polygon(polygon, fill=255)
+    feather = np.asarray(mask.filter(ImageFilter.GaussianBlur(radius=26)), dtype=np.float32) / 255.0
+    feather = feather[:, :, None]
+    texture = np.rint(photo * feather + base * (1.0 - feather)).clip(0, 255).astype(np.uint8)
+    _feature_fill(texture, landmarks, skin_rgb)
+    return Image.fromarray(texture, mode="RGB")
+
+
+def _eyeballs_mesh(observation: FaceLandmarkObservation) -> trimesh.Trimesh:
+    points = np.asarray(observation.points_xyz, dtype=np.float64)
+    components: list[trimesh.Trimesh] = []
+    eye_specs = (
+        (33, 133, 159, 145, 468),
+        (362, 263, 386, 374, 473),
+    )
+    colors: list[NDArray[np.uint8]] = []
+    vertices_all: list[NDArray[np.float64]] = []
+    faces_all: list[NDArray[np.int64]] = []
+    vertex_offset = 0
+    for outer, inner, upper, lower, iris_index in eye_specs:
+        width = float(np.linalg.norm(points[outer] - points[inner]))
+        eye_height = max(float(np.linalg.norm(points[upper] - points[lower])), 2.0)
+        if width <= 1.0:
+            continue
+        center = (points[outer] + points[inner]) * 0.5
+        center[1] = (points[upper, 1] + points[lower, 1]) * 0.5
+        eye_contour = points[[outer, inner, upper, lower]]
+        center[2] = float(eye_contour[:, 2].max()) - 1.4
+        sclera = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+        sclera_vertices = np.asarray(sclera.vertices) * [width * 0.24, eye_height * 0.43, 2.2]
+        sclera_vertices += center
+        vertices_all.append(sclera_vertices)
+        faces_all.append(np.asarray(sclera.faces, dtype=np.int64) + vertex_offset)
+        colors.append(np.tile(np.asarray([248, 241, 228, 255], dtype=np.uint8), (len(sclera_vertices), 1)))
+        vertex_offset += len(sclera_vertices)
+
+        iris_center = points[iris_index].copy()
+        iris_center[2] = center[2] + 2.05
+        iris = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+        iris_vertices = np.asarray(iris.vertices) * [eye_height * 0.27, eye_height * 0.27, 0.65]
+        iris_vertices += iris_center
+        vertices_all.append(iris_vertices)
+        faces_all.append(np.asarray(iris.faces, dtype=np.int64) + vertex_offset)
+        colors.append(np.tile(np.asarray([100, 67, 43, 255], dtype=np.uint8), (len(iris_vertices), 1)))
+        vertex_offset += len(iris_vertices)
+
+        pupil = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+        pupil_vertices = np.asarray(pupil.vertices) * [eye_height * 0.11, eye_height * 0.11, 0.45]
+        pupil_vertices += iris_center + np.asarray([0.0, 0.0, 0.55])
+        vertices_all.append(pupil_vertices)
+        faces_all.append(np.asarray(pupil.faces, dtype=np.int64) + vertex_offset)
+        colors.append(np.tile(np.asarray([28, 21, 17, 255], dtype=np.uint8), (len(pupil_vertices), 1)))
+        vertex_offset += len(pupil_vertices)
+
+    combined = trimesh.Trimesh(
+        vertices=np.vstack(vertices_all),
+        faces=np.vstack(faces_all),
+        process=False,
+    )
+    combined.visual.vertex_colors = np.vstack(colors)
+    return combined
 
 
 def apply_face_texture(
-    shell_mesh: trimesh.Trimesh,
+    head_mesh: trimesh.Trimesh,
     observation: FaceLandmarkObservation,
+    skin_rgb: list[int] | tuple[int, int, int] | None = None,
+    include_eyeballs: bool = True,
+    texture_path: Path | None = None,
 ) -> trimesh.Scene:
     with Image.open(observation.image_path) as source:
         image = source.convert("RGB")
 
-    landmarks = observation.normalized_xyz
-    if landmarks.shape != (478, 3):
+    landmarks = np.asarray(observation.normalized_xyz, dtype=np.float64)
+    points = np.asarray(observation.points_xyz, dtype=np.float64)
+    if landmarks.shape != (478, 3) or points.shape != (478, 3):
         raise ValueError("Face texture mapping requires 478 MediaPipe landmarks.")
-    if (
-        observation.triangles.ndim != 2
-        or observation.triangles.shape[1] != 3
-        or len(observation.triangles) == 0
-    ):
-        raise ValueError("Face reconstruction requires triangular MediaPipe topology.")
-    if observation.triangles.min() < 0 or observation.triangles.max() >= len(landmarks):
-        raise ValueError("MediaPipe face topology references an invalid landmark.")
-
-    skin_tone = _sample_skin_tone(image, landmarks)
-    face_vertices = np.asarray(observation.points_xyz, dtype=np.float64).copy()
-    face_vertices[:, 2] += 3.0
-    face_faces = np.asarray(observation.triangles, dtype=np.int64).copy()
-    triangle_normals_z = np.cross(
-        face_vertices[face_faces[:, 1]] - face_vertices[face_faces[:, 0]],
-        face_vertices[face_faces[:, 2]] - face_vertices[face_faces[:, 0]],
-    )[:, 2]
-    if np.median(triangle_normals_z) < 0.0:
-        face_faces = face_faces[:, [0, 2, 1]]
-    face_uvs = np.clip(landmarks[:, :2], 0.0, 1.0)
-
-    skin_material = trimesh.visual.material.PBRMaterial(
-        name="sampled_skin",
-        baseColorFactor=[int(channel) for channel in skin_tone] + [255],
-        metallicFactor=0.0,
-        roughnessFactor=0.88,
+    if not np.isfinite(landmarks).all() or not np.isfinite(points).all():
+        raise ValueError("Face texture mapping requires finite MediaPipe landmarks.")
+    skin = (
+        np.asarray(skin_rgb, dtype=np.uint8)
+        if skin_rgb is not None
+        else _sample_skin_tone(image, landmarks)
     )
-    face_material = trimesh.visual.material.PBRMaterial(
-        name="captured_face",
+
+    image_uvs = _vertex_image_uvs(np.asarray(head_mesh.vertices), observation)
+    # The control landmarks establish the expected top-to-bottom photo orientation.
+    trimesh_uvs = np.column_stack((image_uvs[:, 0], 1.0 - image_uvs[:, 1]))
+    trimesh_uvs = np.clip(trimesh_uvs, 1e-5, 1.0 - 1e-5)
+    texture = _full_head_texture(image, landmarks, skin)
+    if texture_path is not None:
+        texture_path.parent.mkdir(parents=True, exist_ok=True)
+        texture.save(texture_path, format="PNG")
+    material = trimesh.visual.material.PBRMaterial(
+        name="head_skin",
         baseColorFactor=[255, 255, 255, 255],
-        baseColorTexture=image,
+        baseColorTexture=texture,
         metallicFactor=0.0,
-        roughnessFactor=0.88,
+        roughnessFactor=0.86,
     )
 
-    shell_mesh.visual = trimesh.visual.texture.TextureVisuals(material=skin_material)
-    face_mesh = trimesh.Trimesh(
-        vertices=face_vertices,
-        faces=face_faces,
-        process=False,
-    )
-    face_mesh.visual = trimesh.visual.texture.TextureVisuals(
-        uv=face_uvs,
-        material=face_material,
-    )
+    head_mesh.visual = trimesh.visual.texture.TextureVisuals(uv=trimesh_uvs, material=material)
     scene = trimesh.Scene()
-    scene.add_geometry(shell_mesh, node_name="skin_head_ears", geom_name="skin_head_ears")
-    scene.add_geometry(face_mesh, node_name="mediapipe_face", geom_name="mediapipe_face")
-    _add_feature_caps(scene, face_vertices, face_faces, face_uvs, face_material)
+    scene.add_geometry(head_mesh, node_name="head_skin", geom_name="head_skin")
+    if include_eyeballs:
+        scene.add_geometry(
+            _eyeballs_mesh(observation),
+            node_name="eyeballs",
+            geom_name="eyeballs",
+        )
+    return scene
+
+
+def apply_skin_material(
+    head_mesh: trimesh.Trimesh,
+    skin_rgb: list[int] | tuple[int, int, int],
+) -> trimesh.Scene:
+    material = trimesh.visual.material.PBRMaterial(
+        name="head_skin",
+        baseColorFactor=[int(channel) for channel in skin_rgb] + [255],
+        metallicFactor=0.0,
+        roughnessFactor=0.86,
+    )
+    head_mesh.visual = trimesh.visual.TextureVisuals(material=material)
+    scene = trimesh.Scene()
+    scene.add_geometry(head_mesh, node_name="head_skin", geom_name="head_skin")
     return scene
 
 

@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import importlib.util
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 
 import numpy as np
 from numpy.typing import NDArray
 import trimesh
 
-from pipeline.landmarks.face_mesh import FACE_OVAL_INDICES
 from pipeline.templates.base import HeadEarTemplateInterface
 
 
@@ -36,6 +41,10 @@ _MEDIAPIPE_68 = np.asarray(
     ],
     dtype=np.int64,
 )
+_FACE_SHAPE_NAMES = {"oval", "round", "square", "heart", "oblong"}
+_JAW_LANDMARKS = {172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397}
+_FOREHEAD_LANDMARKS = {10, 338, 297, 332, 284, 251, 389, 356, 127, 162, 21, 54, 103, 67, 109}
+_CHEEK_LANDMARKS = {234, 454, 127, 356}
 
 # Verified against the official GNM v3.0 head model topology.
 GNM_V3_EAR_VERTEX_INDICES = {
@@ -125,45 +134,70 @@ def _inverse_transform(
     return (points - translation) @ rotation.T / scale
 
 
-def _points_inside_polygon(
-    points: NDArray[np.float64],
-    polygon: NDArray[np.float64],
-) -> NDArray[np.bool_]:
-    inside = np.zeros(len(points), dtype=bool)
-    previous = polygon[-1]
-    for current in polygon:
-        crosses_y = (current[1] > points[:, 1]) != (previous[1] > points[:, 1])
-        crossing_x = (
-            (previous[0] - current[0])
-            * (points[:, 1] - current[1])
-            / (previous[1] - current[1] + np.finfo(np.float64).eps)
-            + current[0]
-        )
-        inside ^= crosses_y & (points[:, 0] < crossing_x)
-        previous = current
-    return inside
-
-
-def _remove_textured_face_region(
-    mesh: trimesh.Trimesh,
-    face_landmarks: NDArray[np.float64],
-) -> None:
-    triangles = np.asarray(mesh.vertices, dtype=np.float64)[mesh.faces]
-    polygon = face_landmarks[np.asarray(FACE_OVAL_INDICES), :2]
-    centers_inside = _points_inside_polygon(triangles[:, :, :2].mean(axis=1), polygon)
-    vertices_inside = _points_inside_polygon(
-        triangles[:, :, :2].reshape(-1, 2),
-        polygon,
-    ).reshape(-1, 3).any(axis=1)
-    occluding = (triangles[:, :, 2].max(axis=1) > 10.0) & (
-        centers_inside | vertices_inside
+def _worker_python() -> str:
+    configured = os.environ.get("JEWELFIT_GNM_PYTHON")
+    if configured:
+        return configured
+    if importlib.util.find_spec("gnm") is not None:
+        return sys.executable
+    project_root = Path(__file__).resolve().parents[2]
+    candidates = (
+        project_root / ".venv-gnm" / "Scripts" / "python.exe",
+        project_root / ".venv-gnm" / "bin" / "python",
     )
-    mesh.update_faces(~occluding)
-    mesh.remove_unreferenced_vertices()
-    mesh.fix_normals()
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    raise RuntimeError(
+        "GNM is not installed in the active Python environment. Set "
+        "JEWELFIT_GNM_PYTHON to the Python executable containing gnm.shape."
+    )
 
 
-class GNMHeadAdapter(HeadEarTemplateInterface):
+@lru_cache(maxsize=8)
+def _generate_vertices_with_worker(
+    model_path: str,
+    model_mtime_ns: int,
+    identity: tuple[float, ...],
+) -> NDArray[np.float64]:
+    del model_mtime_ns
+    worker = Path(__file__).resolve().parents[2] / "scripts" / "gnm_worker.py"
+    with tempfile.TemporaryDirectory(prefix="jewelfit-gnm-") as temp_dir:
+        temp_path = Path(temp_dir)
+        identity_path = temp_path / "identity.json"
+        output_path = temp_path / "vertices.npy"
+        identity_path.write_text(json.dumps(identity), encoding="utf-8")
+        command = [
+            _worker_python(),
+            str(worker),
+            "--model",
+            model_path,
+            "--identity",
+            str(identity_path),
+            "--output",
+            str(output_path),
+        ]
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=120,
+        )
+        if completed.returncode:
+            raise RuntimeError(
+                "GNM shape worker failed: "
+                f"{completed.stderr.strip() or completed.stdout.strip()}"
+            )
+        if not output_path.is_file():
+            raise RuntimeError("GNM shape worker completed without producing vertices.")
+        vertices = np.load(output_path, allow_pickle=False)
+    if vertices.ndim != 2 or vertices.shape[1] != 3 or not np.isfinite(vertices).all():
+        raise ValueError("GNM shape worker returned invalid vertices.")
+    return np.asarray(vertices, dtype=np.float64) * 1000.0
+
+
+class GnmTemplateAdapter(HeadEarTemplateInterface):
     """Loads a local GNM v3.0 head NPZ without changing the app Python runtime."""
 
     def __init__(self, model_path: Path = DEFAULT_MODEL_PATH) -> None:
@@ -180,6 +214,13 @@ class GNMHeadAdapter(HeadEarTemplateInterface):
             stat.st_size,
         )
         self._validate_anchor_indices()
+        self._last_transform: tuple[
+            NDArray[np.float64],
+            float,
+            NDArray[np.float64],
+            NDArray[np.float64],
+            bool,
+        ] | None = None
 
     @classmethod
     def is_installed(cls, model_path: Path = DEFAULT_MODEL_PATH) -> bool:
@@ -222,7 +263,20 @@ class GNMHeadAdapter(HeadEarTemplateInterface):
                 )
 
     def _base_vertices(self) -> NDArray[np.float64]:
-        return np.asarray(self._model["template_vertex_positions"], dtype=np.float64) * 1000.0
+        stat = self.model_path.stat()
+        return _generate_vertices_with_worker(
+            str(self.model_path.resolve()),
+            stat.st_mtime_ns,
+            tuple(0.0 for _ in self._model["identity_names"]),
+        )
+
+    def _generate_vertices(self, identity: NDArray[np.float64]) -> NDArray[np.float64]:
+        stat = self.model_path.stat()
+        return _generate_vertices_with_worker(
+            str(self.model_path.resolve()),
+            stat.st_mtime_ns,
+            tuple(float(value) for value in identity),
+        )
 
     def _identity_basis(self) -> NDArray[np.float64]:
         return np.asarray(self._model["vertex_identity_basis"], dtype=np.float64) * 1000.0
@@ -283,11 +337,15 @@ class GNMHeadAdapter(HeadEarTemplateInterface):
         matched_vertices: NDArray[np.int64],
         base_vertices: NDArray[np.float64],
         identity_basis: NDArray[np.float64],
+        landmark_weights: NDArray[np.float64],
     ) -> NDArray[np.float64]:
         basis = identity_basis[:, matched_vertices, :]
-        design = basis.transpose(1, 2, 0).reshape(-1, basis.shape[0])
+        design = basis.transpose(1, 2, 0).reshape(-1, basis.shape[0]).copy()
         base = base_vertices[matched_vertices]
         residual = (target_model - base).reshape(-1)
+        component_weights = np.repeat(np.sqrt(landmark_weights), 3)
+        design *= component_weights[:, None]
+        residual *= component_weights
         regularization = 0.35
         normal_matrix = design.T @ design
         normal_matrix.flat[:: len(normal_matrix) + 1] += regularization
@@ -298,9 +356,12 @@ class GNMHeadAdapter(HeadEarTemplateInterface):
         self,
         points: NDArray[np.float64],
         initial_identity: NDArray[np.float64],
+        face_type: str | None = None,
+        face_ratios: dict | None = None,
     ) -> tuple[
         NDArray[np.float64],
         float,
+        NDArray[np.float64],
         NDArray[np.float64],
         NDArray[np.float64],
     ]:
@@ -312,6 +373,28 @@ class GNMHeadAdapter(HeadEarTemplateInterface):
             raise ValueError("GNM model has no skin vertices available for face fitting.")
 
         coefficients = initial_identity
+        landmark_weights = np.ones(len(_MEDIAPIPE_68), dtype=np.float64)
+        focus_landmarks = {
+            "heart": _JAW_LANDMARKS,
+            "square": _JAW_LANDMARKS | _CHEEK_LANDMARKS,
+            "round": _CHEEK_LANDMARKS,
+            "oblong": _FOREHEAD_LANDMARKS | _JAW_LANDMARKS,
+        }.get(face_type, set())
+        landmark_weights[np.isin(_MEDIAPIPE_68, list(focus_landmarks))] = 1.35
+        if face_ratios:
+            jaw_ratio = float(face_ratios.get("jaw_to_cheek", 1.0))
+            forehead_ratio = float(face_ratios.get("forehead_to_cheek", 1.0))
+            if not np.isfinite([jaw_ratio, forehead_ratio]).all():
+                raise ValueError("GNM face ratios must be finite numbers.")
+            jaw_weight = 1.0 + np.clip(1.0 - jaw_ratio, 0.0, 0.5)
+            forehead_weight = 1.0 + np.clip(forehead_ratio - 0.75, 0.0, 0.5)
+            jaw_mask = np.isin(_MEDIAPIPE_68, list(_JAW_LANDMARKS))
+            forehead_mask = np.isin(_MEDIAPIPE_68, list(_FOREHEAD_LANDMARKS))
+            landmark_weights[jaw_mask] = np.maximum(landmark_weights[jaw_mask], jaw_weight)
+            landmark_weights[forehead_mask] = np.maximum(
+                landmark_weights[forehead_mask],
+                forehead_weight,
+            )
         vertices = base + np.einsum("i,ivc->vc", coefficients, basis, optimize=True)
         for _ in range(2):
             scale, rotation, translation, matched, targets = self._face_alignment(
@@ -325,6 +408,7 @@ class GNMHeadAdapter(HeadEarTemplateInterface):
                 matched,
                 base,
                 basis,
+                landmark_weights,
             )
             vertices = base + np.einsum(
                 "i,ivc->vc",
@@ -338,7 +422,7 @@ class GNMHeadAdapter(HeadEarTemplateInterface):
             vertices,
             face_vertex_indices,
         )
-        return vertices, scale, rotation, translation
+        return vertices, scale, rotation, translation, coefficients
 
     def _canonical_transform(
         self,
@@ -353,7 +437,7 @@ class GNMHeadAdapter(HeadEarTemplateInterface):
         if eye_distance <= 1e-6:
             raise ValueError("GNM Head eye groups have no measurable separation.")
         scale = 63.0 / eye_distance
-        translation = np.asarray([0.0, 23.0, 0.0]) - eye_center * scale
+        translation = -eye_center * scale
         return scale, translation
 
     def generate_mesh(self, shape_params: dict | None = None) -> trimesh.Trimesh:
@@ -370,62 +454,158 @@ class GNMHeadAdapter(HeadEarTemplateInterface):
 
         face_landmarks = shape_params.get("face_landmarks_xyz")
         if face_landmarks is not None:
+            face_type = shape_params.get("face_type")
+            if face_type is not None and face_type not in _FACE_SHAPE_NAMES:
+                raise ValueError(f"Unsupported face_type: {face_type!r}.")
             points = np.asarray(face_landmarks, dtype=np.float64)
             if points.shape != (478, 3) or not np.isfinite(points).all():
                 raise ValueError("GNM face fitting requires 478 finite 3D landmarks.")
-            vertices, scale, rotation, translation = self._fit_to_face(points, identity)
-            vertices = scale * vertices @ rotation + translation
-        else:
-            vertices = self._base_vertices() + np.einsum(
-                "i,ivc->vc",
+            _, scale, rotation, translation, fitted_identity = self._fit_to_face(
+                points,
                 identity,
-                self._identity_basis(),
-                optimize=True,
+                face_type=face_type,
+                face_ratios=shape_params.get("face_ratios"),
             )
+            vertices = self._generate_vertices(fitted_identity)
+            vertices = scale * vertices @ rotation + translation
+            self._last_transform = (
+                fitted_identity.copy(),
+                scale,
+                rotation.copy(),
+                translation.copy(),
+                True,
+            )
+        else:
+            vertices = self._generate_vertices(identity)
             scale, translation = self._canonical_transform(vertices)
             vertices = vertices * scale + translation
+            self._last_transform = (
+                identity.copy(),
+                scale,
+                np.eye(3, dtype=np.float64),
+                translation.copy(),
+                False,
+            )
 
         mesh = trimesh.Trimesh(
             vertices=vertices,
             faces=self._faces(),
             process=False,
         )
-        if face_landmarks is not None:
-            _remove_textured_face_region(mesh, np.asarray(face_landmarks, dtype=np.float64))
         return mesh
 
-    def default_ear_landmarks(self) -> dict:
-        vertices = self._base_vertices()
-        scale, translation = self._canonical_transform(vertices)
-        faces = self._faces()
-        mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    def generate_eye_meshes(self) -> dict[str, trimesh.Trimesh]:
+        if self._last_transform is None:
+            self.generate_mesh()
+        assert self._last_transform is not None
+        identity, scale, rotation, translation, fitted = self._last_transform
+        vertices = self._generate_vertices(identity)
+        if fitted:
+            vertices = scale * vertices @ rotation + translation
+        else:
+            vertices = vertices * scale + translation
+        triangles = np.asarray(self._model["triangles"], dtype=np.int64)
+        materials = {
+            "scleras": ("eyeballs", [248, 241, 228, 255], 0.32),
+            "irises": ("irises", [100, 67, 43, 255], 0.28),
+            "pupils": ("pupils", [28, 21, 17, 255], 0.2),
+        }
+        geometries: dict[str, trimesh.Trimesh] = {}
+        for group_name, (geometry_name, color, roughness) in materials.items():
+            mask = self._group(group_name) > 0.5
+            faces = triangles[np.all(mask[triangles], axis=1)]
+            if not len(faces):
+                raise ValueError(f"GNM has no topology for the {group_name} eye group.")
+            used = np.unique(faces)
+            remap = np.full(len(vertices), -1, dtype=np.int64)
+            remap[used] = np.arange(len(used), dtype=np.int64)
+            geometry = trimesh.Trimesh(
+                vertices=vertices[used],
+                faces=remap[faces],
+                process=False,
+            )
+            geometry.visual = trimesh.visual.TextureVisuals(
+                material=trimesh.visual.material.PBRMaterial(
+                    name=geometry_name,
+                    baseColorFactor=color,
+                    metallicFactor=0.0,
+                    roughnessFactor=roughness,
+                )
+            )
+            geometries[geometry_name] = geometry
+        return geometries
+
+    def ear_landmarks_for_mesh(self, mesh: trimesh.Trimesh, offset_mm: float = 0.3) -> dict:
+        vertices = np.asarray(mesh.vertices, dtype=np.float64)
         normals = np.asarray(mesh.vertex_normals, dtype=np.float64)
+        ears = self._group("ears") > 0.5
         result: dict[str, dict] = {}
         for side, gnm_side in _JEWELFIT_SIDE_TO_GNM.items():
-            landmarks = GNM_V3_EAR_VERTEX_INDICES[gnm_side]
             side_sign = -1.0 if side == "left" else 1.0
+            side_mask = self._group(gnm_side) > 0.5
+            indices = np.flatnonzero(ears & side_mask & (vertices[:, 0] * side_sign > 55.0))
+            if len(indices) < 10:
+                raise ValueError(f"GNM mesh has too few {side} ear surface vertices.")
+            ear_vertices = vertices[indices]
+            low_y = float(ear_vertices[:, 1].min())
+            high_y = float(ear_vertices[:, 1].max())
+            height = high_y - low_y
+            if height <= 1e-6:
+                raise ValueError(f"GNM {side} ear region has no measurable height.")
+
+            def choose(mask: NDArray[np.bool_], score: NDArray[np.float64]) -> int:
+                candidates = indices[mask]
+                if len(candidates) == 0:
+                    raise ValueError(f"Could not locate a GNM {side} ear anchor.")
+                return int(candidates[np.argmax(score[mask])])
+
+            local_y = vertices[indices, 1]
+            local_x = vertices[indices, 0] * side_sign
+            local_z = vertices[indices, 2]
+            lobe = int(indices[np.argmin(local_y)])
+            upper = local_y >= low_y + height * 0.68
+            helix = choose(upper, local_x)
+            mid = (local_y >= low_y + height * 0.34) & (local_y <= low_y + height * 0.76)
+            tragus = choose(mid, local_z)
+            bowl_target_y = low_y + height * 0.55
+            bowl_score = -(
+                ((local_y - bowl_target_y) / max(height, 1.0)) ** 2
+                + ((local_x - np.median(local_x)) / max(height, 1.0)) ** 2
+            )
+            concha = int(indices[np.argmax(bowl_score - (local_z - np.median(local_z)) ** 2 / height**2)])
+            selected = {
+                "lobe_tip": lobe,
+                "helix_apex": helix,
+                "tragus": tragus,
+                "concha_center": concha,
+            }
             result[side] = {}
-            for name, index in landmarks.items():
+            for name, index in selected.items():
                 normal = normals[index].copy()
-                if normal[0] * side_sign < 0.0:
+                if normal[0] * side_sign < 0:
                     normal *= -1.0
                 normal_length = float(np.linalg.norm(normal))
                 if normal_length <= 1e-8:
-                    raise ValueError(
-                        f"GNM {side} {name} vertex has no valid surface normal."
-                    )
+                    raise ValueError(f"GNM {side} {name} has no valid surface normal.")
                 normal /= normal_length
                 up = np.asarray([0.0, 1.0, 0.0], dtype=np.float64)
                 up -= np.dot(up, normal) * normal
-                up_length = float(np.linalg.norm(up))
-                if up_length <= 1e-8:
+                if np.linalg.norm(up) <= 1e-8:
                     up = np.asarray([1.0, 0.0, 0.0], dtype=np.float64)
                     up -= np.dot(up, normal) * normal
-                    up_length = float(np.linalg.norm(up))
-                up /= up_length
+                up /= max(float(np.linalg.norm(up)), 1e-8)
+                position = vertices[index] + normal * offset_mm
                 result[side][name] = {
-                    "position_xyz": (vertices[index] * scale + translation).round(3).tolist(),
+                    "position_xyz": position.round(3).tolist(),
                     "normal_xyz": normal.round(5).tolist(),
                     "up_xyz": up.round(5).tolist(),
+                    "surface_vertex_index": index,
                 }
         return result
+
+    def default_ear_landmarks(self) -> dict:
+        mesh = self.generate_mesh()
+        return self.ear_landmarks_for_mesh(mesh)
+
+
+GNMHeadAdapter = GnmTemplateAdapter

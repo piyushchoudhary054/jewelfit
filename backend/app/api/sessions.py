@@ -14,12 +14,16 @@ from backend.app.database import get_db
 from backend.app.models import ReconstructionJob, ScanSession
 from backend.app.schemas import (
     AnchorUpdateIn,
+    HairstyleUpdateIn,
     SessionCreate,
     SessionOut,
     SessionUploadOut,
 )
+from pipeline.reconstruct.face_texture import clamp_glb_texture_wrapping
 from pipeline.landmarks.ear_anchors import solve_ear_anchors
+from pipeline.templates.hair_builder import replace_scene_hairstyle
 from backend.app.workers.runner import run_job_in_background
+import trimesh
 
 router = APIRouter(prefix="/api/v1/sessions", tags=["sessions"])
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
@@ -129,6 +133,45 @@ def get_session_anchors(session_id: str, db: Session = Depends(get_db)):
     if not session.anchors_json_path or not Path(session.anchors_json_path).exists():
         raise HTTPException(status_code=404, detail="Anchors not generated yet")
     return json.loads(Path(session.anchors_json_path).read_text(encoding="utf-8"))
+
+
+@router.get("/{session_id}/appearance")
+def get_session_appearance(session_id: str, db: Session = Depends(get_db)):
+    session = db.get(ScanSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="ScanSession not found")
+    profile_path = settings.storage_dir / "runs" / session.id / "appearance.json"
+    if not profile_path.is_file():
+        raise HTTPException(status_code=404, detail="Appearance profile not generated yet")
+    return json.loads(profile_path.read_text(encoding="utf-8"))
+
+
+@router.post("/{session_id}/hairstyle")
+def update_session_hairstyle(
+    session_id: str,
+    payload: HairstyleUpdateIn,
+    db: Session = Depends(get_db),
+):
+    session = db.get(ScanSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="ScanSession not found")
+    run_dir = settings.storage_dir / "runs" / session.id
+    profile_path = run_dir / "appearance.json"
+    mesh_path = run_dir / "reconstructed.glb"
+    if not profile_path.is_file() or not mesh_path.is_file():
+        raise HTTPException(status_code=409, detail="Reconstruct the session before changing hairstyle.")
+    appearance = json.loads(profile_path.read_text(encoding="utf-8"))
+    scene = trimesh.load(mesh_path, force="scene")
+    try:
+        applied = replace_scene_hairstyle(scene, payload.hairstyle, appearance)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    appearance["hairstyle_selection"] = payload.hairstyle
+    appearance["applied_hair_length"] = applied
+    scene.export(mesh_path)
+    clamp_glb_texture_wrapping(mesh_path)
+    profile_path.write_text(json.dumps(appearance, indent=2), encoding="utf-8")
+    return appearance
 
 
 @router.post("/{session_id}/anchors")
