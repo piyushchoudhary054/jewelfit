@@ -21,7 +21,6 @@ from pipeline.landmarks.appearance_analyzer import (
     save_appearance,
 )
 from pipeline.reconstruct.face_texture import (
-    apply_face_texture,
     apply_skin_material,
     clamp_glb_texture_wrapping,
 )
@@ -97,12 +96,11 @@ class NeuralFallbackBackend(ReconstructionBackend):
             reproj_err = 1.15
 
         if face_observation is not None:
-            scene = apply_face_texture(
+            scene = apply_skin_material(
                 mesh,
-                face_observation,
-                skin_rgb=appearance["skin_rgb"],
+                appearance["skin_rgb"],
+                observation=face_observation,
                 include_eyeballs=not has_gnm_eyes,
-                texture_path=session_dir / "face_texture.png",
             )
         else:
             scene = apply_skin_material(mesh, appearance["skin_rgb"])
@@ -112,7 +110,6 @@ class NeuralFallbackBackend(ReconstructionBackend):
         hair_mesh = build_hair_mesh(
             mesh,
             appearance["hair_length"],
-            appearance["hair_color_rgb"],
         )
         scene.add_geometry(hair_mesh, node_name="hair_mesh", geom_name="hair_mesh")
 

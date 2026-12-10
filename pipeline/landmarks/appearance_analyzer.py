@@ -31,6 +31,9 @@ def default_appearance() -> dict:
         "hair_color_hex": _hex(_DEFAULT_HAIR),
         "hairstyle_selection": "auto",
         "applied_hair_length": "short",
+        "head_pose": {"yaw_deg": 0.0, "pitch_deg": 0.0, "roll_deg": 0.0},
+        "photo_projection": None,
+        "reference_image_name": None,
     }
 
 
@@ -157,6 +160,34 @@ def _sample_hair_and_length(
     return hair_rgb.astype(int).tolist(), hair_length
 
 
+def _photo_alignment(observation: FaceLandmarkObservation) -> tuple[dict, list[list[float]]]:
+    landmarks = np.asarray(observation.normalized_xyz, dtype=np.float64)
+    points = np.asarray(observation.points_xyz, dtype=np.float64)
+    design = np.column_stack((points, np.ones(len(points), dtype=np.float64)))
+    projection, _, _, _ = np.linalg.lstsq(design, landmarks[:, :2], rcond=None)
+
+    left_eye = landmarks[33, :2]
+    right_eye = landmarks[263, :2]
+    roll = -float(np.degrees(np.arctan2(
+        right_eye[1] - left_eye[1],
+        right_eye[0] - left_eye[0],
+    )))
+    left_span = max(float(landmarks[1, 0] - landmarks[234, 0]), 1e-6)
+    right_span = max(float(landmarks[454, 0] - landmarks[1, 0]), 1e-6)
+    yaw = float(np.clip((left_span - right_span) / (left_span + right_span) * 70.0, -35.0, 35.0))
+    eye_y = float((landmarks[33, 1] + landmarks[263, 1]) * 0.5)
+    mouth_y = float((landmarks[13, 1] + landmarks[14, 1]) * 0.5)
+    nose_y = float(landmarks[1, 1])
+    vertical_ratio = (nose_y - eye_y) / max(mouth_y - eye_y, 1e-6)
+    pitch = float(np.clip((vertical_ratio - 0.5) * 80.0, -30.0, 30.0))
+    pose = {
+        "yaw_deg": round(yaw, 3),
+        "pitch_deg": round(pitch, 3),
+        "roll_deg": round(roll, 3),
+    }
+    return pose, np.round(projection, 8).tolist()
+
+
 def analyze_appearance(observation: FaceLandmarkObservation) -> dict:
     landmarks = np.asarray(observation.normalized_xyz, dtype=np.float64)
     if landmarks.shape != (478, 3) or not np.isfinite(landmarks).all():
@@ -168,6 +199,7 @@ def analyze_appearance(observation: FaceLandmarkObservation) -> dict:
     skin_rgb = _sample_skin(pixels, landmarks, face_height_px)
     hair_rgb, hair_length = _sample_hair_and_length(pixels, landmarks, skin_rgb)
     skin = skin_rgb.astype(int).tolist()
+    head_pose, photo_projection = _photo_alignment(observation)
     return {
         "face_type": face_type,
         "face_ratios": ratios,
@@ -178,6 +210,9 @@ def analyze_appearance(observation: FaceLandmarkObservation) -> dict:
         "hair_color_hex": _hex(hair_rgb),
         "hairstyle_selection": "auto",
         "applied_hair_length": hair_length,
+        "head_pose": head_pose,
+        "photo_projection": photo_projection,
+        "reference_image_name": observation.image_path.name,
     }
 
 

@@ -51,13 +51,21 @@ def test_appearance_detects_face_shape_skin_tone_and_long_hair(tmp_path):
     path = tmp_path / "appearance.png"
     image.save(path)
 
-    profile = analyze_appearance(_observation(path))
+    observation = _observation(path)
+    profile = analyze_appearance(observation)
 
     assert profile["face_type"] == "heart"
     assert profile["skin_rgb"] == list(skin)
     assert profile["skin_hex"] == "#be8467"
     assert profile["hair_length"] == "long"
     assert profile["hair_color_rgb"] == list(dark_hair)
+    assert profile["reference_image_name"] == path.name
+    assert profile["photo_projection"] is not None
+    assert set(profile["head_pose"]) == {"yaw_deg", "pitch_deg", "roll_deg"}
+    assert all(np.isfinite(value) for value in profile["head_pose"].values())
+    projection = np.asarray(profile["photo_projection"])
+    points = np.column_stack((observation.points_xyz, np.ones(478)))
+    assert np.allclose(points[[10, 152, 234, 454]] @ projection, observation.normalized_xyz[[10, 152, 234, 454], :2])
 
 
 @pytest.mark.parametrize(

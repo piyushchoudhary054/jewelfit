@@ -50,6 +50,14 @@ export interface AppearanceProfile {
   hair_color_hex: string;
   hairstyle_selection: "auto" | "short" | "long";
   applied_hair_length: "short" | "long";
+  head_pose: { yaw_deg: number; pitch_deg: number; roll_deg: number };
+  photo_projection: [
+    [number, number],
+    [number, number],
+    [number, number],
+    [number, number],
+  ] | null;
+  reference_image_name: string | null;
 }
 
 async function responseError(response: Response): Promise<Error> {

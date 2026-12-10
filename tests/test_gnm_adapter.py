@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from scipy.spatial import cKDTree
 
 from pipeline.templates.gnm_adapter import (
     DEFAULT_MODEL_PATH,
@@ -150,14 +151,14 @@ def test_gnm_builds_short_and_ear_clear_long_hair():
     template = GnmTemplateAdapter()
     head = template.generate_mesh()
 
-    short = build_hair_mesh(head, "short", [45, 32, 25])
-    long = build_hair_mesh(head, "long", [45, 32, 25])
+    short = build_hair_mesh(head, "short")
+    long = build_hair_mesh(head, "long")
 
     assert len(short.faces) > 100
     assert len(long.faces) > len(short.faces)
+    assert list(long.visual.material.baseColorFactor[:3]) == [28, 24, 22]
+    assert np.max(cKDTree(head.vertices).query(long.vertices)[0]) < 0.5
     centers = long.triangles_center
-    tucked_locks = centers[(np.abs(centers[:, 0]) > 80) & (centers[:, 1] < 15)]
-    assert len(tucked_locks) > 0
     ear_front = centers[
         (np.abs(centers[:, 0]) > 56)
         & (centers[:, 1] > -45)

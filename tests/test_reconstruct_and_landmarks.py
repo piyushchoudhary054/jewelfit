@@ -186,9 +186,13 @@ def test_neural_fallback_uses_detected_face_landmarks(tmp_path, monkeypatch):
     loaded = trimesh.load(result.mesh_glb_path, force="scene")
     assert {"head_skin", "eyeballs", "irises", "pupils", "hair_mesh"} <= set(loaded.geometry)
     assert "mediapipe_face" not in loaded.geometry
-    assert loaded.geometry["head_skin"].visual.material.baseColorTexture is not None
-    assert (tmp_path / "face_texture.png").is_file()
-    assert (tmp_path / "appearance.json").is_file()
+    assert loaded.geometry["head_skin"].visual.material.baseColorTexture is None
+    assert loaded.geometry["head_skin"].visual.material.roughnessFactor == 0.65
+    assert list(loaded.geometry["hair_mesh"].visual.material.baseColorFactor[:3]) == [28, 24, 22]
+    assert not (tmp_path / "face_texture.png").exists()
+    appearance = json.loads((tmp_path / "appearance.json").read_text(encoding="utf-8"))
+    assert appearance["reference_image_name"] == image_path.name
+    assert len(appearance["photo_projection"]) == 4
     exported = Path(result.mesh_glb_path).read_bytes()
     json_length, _ = struct.unpack_from("<II", exported, 12)
     gltf = json.loads(exported[20 : 20 + json_length].decode("utf-8").rstrip(" \0"))

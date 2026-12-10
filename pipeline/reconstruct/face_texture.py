@@ -257,16 +257,26 @@ def apply_face_texture(
 def apply_skin_material(
     head_mesh: trimesh.Trimesh,
     skin_rgb: list[int] | tuple[int, int, int],
+    observation: FaceLandmarkObservation | None = None,
+    include_eyeballs: bool = False,
 ) -> trimesh.Scene:
+    if include_eyeballs and observation is None:
+        raise ValueError("An observation is required to generate eye geometry.")
     material = trimesh.visual.material.PBRMaterial(
         name="head_skin",
         baseColorFactor=[int(channel) for channel in skin_rgb] + [255],
         metallicFactor=0.0,
-        roughnessFactor=0.86,
+        roughnessFactor=0.65,
     )
     head_mesh.visual = trimesh.visual.TextureVisuals(material=material)
     scene = trimesh.Scene()
     scene.add_geometry(head_mesh, node_name="head_skin", geom_name="head_skin")
+    if include_eyeballs and observation is not None:
+        scene.add_geometry(
+            _eyeballs_mesh(observation),
+            node_name="eyeballs",
+            geom_name="eyeballs",
+        )
     return scene
 
 

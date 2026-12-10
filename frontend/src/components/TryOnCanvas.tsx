@@ -9,11 +9,23 @@ import type { AnchorFrame } from "@/lib/api";
 
 export type MetalFinish = "yellow_gold" | "white_gold" | "rose_gold";
 export type CameraPreset = "front" | "left_ear" | "right_ear" | "three_quarter";
+export type PhotoProjection = [
+  [number, number],
+  [number, number],
+  [number, number],
+  [number, number],
+];
+export type HeadPose = { yaw_deg: number; pitch_deg: number; roll_deg: number };
 
 interface TryOnCanvasProps {
+  viewMode?: "model" | "photo-overlay";
+  canvasHeight?: string;
   headGlbUrl: string | null;
   jewelryGlbUrl: string | null;
   anchor: AnchorFrame | null;
+  photoAnchor?: [number, number] | null;
+  photoProjection?: PhotoProjection | null;
+  headPose?: HeadPose | null;
   metalFinish: MetalFinish;
   cameraPreset: CameraPreset;
   offsetMm: [number, number, number];
@@ -43,9 +55,14 @@ function createGemMaterial(pearl: boolean): THREE.MeshPhysicalMaterial {
 }
 
 export default function TryOnCanvas({
+  viewMode = "model",
+  canvasHeight = "320px",
   headGlbUrl,
   jewelryGlbUrl,
   anchor,
+  photoAnchor = null,
+  photoProjection = null,
+  headPose = null,
   metalFinish,
   cameraPreset,
   offsetMm,
@@ -54,7 +71,7 @@ export default function TryOnCanvas({
 }: TryOnCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
-  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const cameraRef = useRef<THREE.Camera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const headGroupRef = useRef<THREE.Group>(new THREE.Group());
   const jewelryGroupRef = useRef<THREE.Group>(new THREE.Group());
@@ -64,29 +81,34 @@ export default function TryOnCanvas({
     if (!container) return;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x11141a);
+    scene.background = viewMode === "photo-overlay" ? null : new THREE.Color(0x11141a);
     sceneRef.current = scene;
 
-    const camera = new THREE.PerspectiveCamera(
-      40,
-      container.clientWidth / Math.max(container.clientHeight, 1),
-      1,
-      2000
-    );
-    camera.position.set(0, 0, 340);
+    const width = Math.max(container.clientWidth, 1);
+    const height = Math.max(container.clientHeight, 1);
+    const camera = viewMode === "photo-overlay"
+      ? new THREE.OrthographicCamera(-width / 2, width / 2, height / 2, -height / 2, 1, 2000)
+      : new THREE.PerspectiveCamera(40, width / height, 1, 2000);
+    camera.position.set(0, 0, viewMode === "photo-overlay" ? 600 : 340);
     cameraRef.current = camera;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-    renderer.setSize(container.clientWidth, container.clientHeight);
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: viewMode === "photo-overlay",
+      preserveDrawingBuffer: true,
+    });
+    renderer.setClearColor(0x000000, viewMode === "photo-overlay" ? 0 : 1);
+    renderer.setSize(width, height);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 0.8;
     container.appendChild(renderer.domElement);
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const roomEnvironment = new RoomEnvironment();
     const environmentTexture = pmremGenerator.fromScene(roomEnvironment, 0.04).texture;
     scene.environment = environmentTexture;
-    scene.environmentIntensity = 1.2;
+    scene.environmentIntensity = 0.8;
     roomEnvironment.traverse((child) => {
       if (child instanceof THREE.Mesh) {
         child.geometry.dispose();
@@ -96,17 +118,22 @@ export default function TryOnCanvas({
     });
     pmremGenerator.dispose();
 
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controlsRef.current = controls;
+    let controls: OrbitControls | null = null;
+    if (viewMode === "model") {
+      controls = new OrbitControls(camera, renderer.domElement);
+      controls.enableDamping = true;
+      controlsRef.current = controls;
+    } else {
+      controlsRef.current = null;
+    }
 
     // Studio 3-point lighting
-    scene.add(new THREE.AmbientLight(0xffffff, 0.7));
-    scene.add(new THREE.HemisphereLight(0xfff6ed, 0x7a5c4d, 0.85));
-    const key = new THREE.DirectionalLight(0xfff5e8, 1.8);
+    scene.add(new THREE.AmbientLight(0xffffff, 0.35));
+    scene.add(new THREE.HemisphereLight(0xfff6ed, 0x7a5c4d, 0.55));
+    const key = new THREE.DirectionalLight(0xfff5e8, 1.0);
     key.position.set(160, 220, 240);
     scene.add(key);
-    const rim = new THREE.DirectionalLight(0xc8dcff, 1.0);
+    const rim = new THREE.DirectionalLight(0xc8dcff, 0.5);
     rim.position.set(-200, 120, -180);
     scene.add(rim);
 
@@ -116,16 +143,25 @@ export default function TryOnCanvas({
     let animId = 0;
     const animate = () => {
       animId = requestAnimationFrame(animate);
-      controls.update();
+      controls?.update();
       renderer.render(scene, camera);
     };
     animate();
 
     const onResize = () => {
       if (!container) return;
-      camera.aspect = container.clientWidth / Math.max(container.clientHeight, 1);
+      const nextWidth = Math.max(container.clientWidth, 1);
+      const nextHeight = Math.max(container.clientHeight, 1);
+      if (camera instanceof THREE.PerspectiveCamera) {
+        camera.aspect = nextWidth / nextHeight;
+      } else if (camera instanceof THREE.OrthographicCamera) {
+        camera.left = -nextWidth / 2;
+        camera.right = nextWidth / 2;
+        camera.top = nextHeight / 2;
+        camera.bottom = -nextHeight / 2;
+      }
       camera.updateProjectionMatrix();
-      renderer.setSize(container.clientWidth, container.clientHeight);
+      renderer.setSize(nextWidth, nextHeight);
     };
     window.addEventListener("resize", onResize);
 
@@ -137,7 +173,7 @@ export default function TryOnCanvas({
       renderer.dispose();
       container.removeChild(renderer.domElement);
     };
-  }, []);
+  }, [viewMode]);
 
   // Load Head/Ear GLB
   useEffect(() => {
@@ -145,7 +181,7 @@ export default function TryOnCanvas({
     const group = headGroupRef.current;
     group.clear();
 
-    if (!headGlbUrl) return;
+    if (viewMode !== "model" || !headGlbUrl) return;
 
     loader.load(headGlbUrl, (gltf) => {
       gltf.scene.traverse((child) => {
@@ -160,9 +196,10 @@ export default function TryOnCanvas({
             }
             material.flatShading = false;
             if (child.name === "head_skin") {
-              material.roughness = 0.86;
+              material.roughness = 0.65;
               material.metalness = 0.0;
-              material.envMapIntensity = 0.18;
+              material.envMapIntensity = 0.12;
+              if (!material.map) material.color.multiplyScalar(0.6);
             } else if (child.name === "hair_mesh") {
               material.roughness = 0.58;
               material.metalness = 0.0;
@@ -177,7 +214,7 @@ export default function TryOnCanvas({
       });
       group.add(gltf.scene);
     });
-  }, [headGlbUrl]);
+  }, [headGlbUrl, viewMode]);
 
   // Load Jewelry GLB
   useEffect(() => {
@@ -239,23 +276,47 @@ export default function TryOnCanvas({
     const group = jewelryGroupRef.current;
     if (!anchor) return;
     const [px, py, pz] = anchor.position_xyz;
-    group.position.set(px + offsetMm[0], py + offsetMm[1], pz + offsetMm[2]);
-
     const normal = new THREE.Vector3(...anchor.normal_xyz).normalize();
     const up = new THREE.Vector3(...anchor.up_xyz).normalize();
     const right = new THREE.Vector3().crossVectors(up, normal).normalize();
     const rotMat = new THREE.Matrix4().makeBasis(right, up, normal);
-    group.quaternion.setFromRotationMatrix(rotMat);
-  }, [anchor, offsetMm]);
+    const anchorRotation = new THREE.Quaternion().setFromRotationMatrix(rotMat);
+    if (viewMode === "photo-overlay") {
+      const container = containerRef.current;
+      const camera = cameraRef.current;
+      if (!container || !(camera instanceof THREE.OrthographicCamera)) return;
+      const [u, v] = photoAnchor ?? [0.5, 0.5];
+      const width = Math.max(container.clientWidth, 1);
+      const height = Math.max(container.clientHeight, 1);
+      const projection = photoProjection;
+      const scaleFromImage = projection
+        ? Math.hypot(projection[0][0] * width, projection[0][1] * height)
+        : 1;
+      const scale = Number.isFinite(scaleFromImage) ? Math.min(20, Math.max(0.1, scaleFromImage)) : 1;
+      group.scale.setScalar(scale);
+      group.position.set((u - 0.5) * width, (0.5 - v) * height, 20 + offsetMm[2]);
+      const pose = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+        THREE.MathUtils.degToRad(headPose?.pitch_deg ?? 0),
+        THREE.MathUtils.degToRad(headPose?.yaw_deg ?? 0),
+        THREE.MathUtils.degToRad(headPose?.roll_deg ?? 0),
+        "YXZ",
+      ));
+      group.quaternion.copy(pose.multiply(anchorRotation));
+    } else {
+      group.scale.setScalar(1);
+      group.position.set(px + offsetMm[0], py + offsetMm[1], pz + offsetMm[2]);
+      group.quaternion.copy(anchorRotation);
+    }
+  }, [anchor, offsetMm, viewMode, photoAnchor, photoProjection, headPose]);
 
   // Camera Presets
   useEffect(() => {
     const camera = cameraRef.current;
     const controls = controlsRef.current;
-    if (!camera || !controls) return;
+    if (viewMode !== "model" || !(camera instanceof THREE.PerspectiveCamera) || !controls) return;
 
     const presets: Record<CameraPreset, [number, number, number]> = {
-      front: [0, 0, 340],
+      front: [0, 0, 380],
       left_ear: [-230, -5, 35],
       right_ear: [230, -5, 35],
       three_quarter: [-170, 20, 250],
@@ -263,11 +324,11 @@ export default function TryOnCanvas({
     camera.position.set(...presets[cameraPreset]);
     controls.target.set(0, -5, 0);
     controls.update();
-  }, [cameraPreset]);
+  }, [cameraPreset, viewMode]);
 
   // Option A: Interactive Raycast Landmark Picker
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!pickLandmarkMode || !onPickPoint || !cameraRef.current || !containerRef.current) return;
+    if (viewMode !== "model" || !pickLandmarkMode || !onPickPoint || !cameraRef.current || !containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
     const ndc = new THREE.Vector2(
       ((e.clientX - rect.left) / rect.width) * 2 - 1,
@@ -295,13 +356,14 @@ export default function TryOnCanvas({
       style={{
         position: "relative",
         width: "100%",
-        height: "620px",
-        borderRadius: "12px",
+        height: viewMode === "photo-overlay" ? "100%" : canvasHeight,
+        borderRadius: viewMode === "photo-overlay" ? 0 : "12px",
         overflow: "hidden",
-        cursor: pickLandmarkMode ? "crosshair" : "grab",
+        cursor: viewMode === "model" && pickLandmarkMode ? "crosshair" : viewMode === "model" ? "grab" : "default",
+        pointerEvents: viewMode === "photo-overlay" ? "none" : "auto",
       }}
     >
-      {!headGlbUrl && (
+        {viewMode === "model" && !headGlbUrl && (
         <div
           style={{
             position: "absolute",
