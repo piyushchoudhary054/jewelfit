@@ -1,0 +1,224 @@
+"use client";
+
+import React, { useEffect, useRef } from "react";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import type { AnchorFrame } from "@/lib/api";
+
+export type MetalFinish = "yellow_gold" | "white_gold" | "rose_gold";
+export type CameraPreset = "front" | "left_ear" | "right_ear" | "three_quarter";
+
+interface TryOnCanvasProps {
+  headGlbUrl: string | null;
+  jewelryGlbUrl: string | null;
+  anchor: AnchorFrame | null;
+  metalFinish: MetalFinish;
+  cameraPreset: CameraPreset;
+  offsetMm: [number, number, number];
+  pickLandmarkMode: boolean;
+  onPickPoint?: (xyz: [number, number, number]) => void;
+}
+
+const METAL_COLORS: Record<MetalFinish, { color: number; metalness: number; roughness: number }> = {
+  yellow_gold: { color: 0xf5c96b, metalness: 0.94, roughness: 0.18 },
+  white_gold: { color: 0xe8edf2, metalness: 0.96, roughness: 0.14 },
+  rose_gold: { color: 0xe8a598, metalness: 0.93, roughness: 0.2 },
+};
+
+export default function TryOnCanvas({
+  headGlbUrl,
+  jewelryGlbUrl,
+  anchor,
+  metalFinish,
+  cameraPreset,
+  offsetMm,
+  pickLandmarkMode,
+  onPickPoint,
+}: TryOnCanvasProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  const headGroupRef = useRef<THREE.Group>(new THREE.Group());
+  const jewelryGroupRef = useRef<THREE.Group>(new THREE.Group());
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x11141a);
+    sceneRef.current = scene;
+
+    const camera = new THREE.PerspectiveCamera(
+      40,
+      container.clientWidth / Math.max(container.clientHeight, 1),
+      1,
+      2000
+    );
+    camera.position.set(0, 0, 340);
+    cameraRef.current = camera;
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    container.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controlsRef.current = controls;
+
+    // Studio 3-point lighting
+    scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+    const key = new THREE.DirectionalLight(0xfff5e8, 1.8);
+    key.position.set(160, 220, 240);
+    scene.add(key);
+    const rim = new THREE.DirectionalLight(0xc8dcff, 1.0);
+    rim.position.set(-200, 120, -180);
+    scene.add(rim);
+
+    scene.add(headGroupRef.current);
+    scene.add(jewelryGroupRef.current);
+
+    let animId = 0;
+    const animate = () => {
+      animId = requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    };
+    animate();
+
+    const onResize = () => {
+      if (!container) return;
+      camera.aspect = container.clientWidth / Math.max(container.clientHeight, 1);
+      camera.updateProjectionMatrix();
+      renderer.setSize(container.clientWidth, container.clientHeight);
+    };
+    window.addEventListener("resize", onResize);
+
+    return () => {
+      cancelAnimationFrame(animId);
+      window.removeEventListener("resize", onResize);
+      renderer.dispose();
+      container.removeChild(renderer.domElement);
+    };
+  }, []);
+
+  // Load Head/Ear GLB
+  useEffect(() => {
+    const loader = new GLTFLoader();
+    const group = headGroupRef.current;
+    group.clear();
+
+    if (!headGlbUrl) {
+      const placeholder = new THREE.Mesh(
+        new THREE.SphereGeometry(75, 32, 32),
+        new THREE.MeshStandardMaterial({ color: 0xd9a794, roughness: 0.55 })
+      );
+      group.add(placeholder);
+      return;
+    }
+
+    loader.load(headGlbUrl, (gltf) => {
+      gltf.scene.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          (child as THREE.Mesh).material = new THREE.MeshStandardMaterial({
+            color: 0xd9a794,
+            roughness: 0.52,
+            metalness: 0.04,
+          });
+        }
+      });
+      group.add(gltf.scene);
+    });
+  }, [headGlbUrl]);
+
+  // Load Jewelry GLB
+  useEffect(() => {
+    const loader = new GLTFLoader();
+    const group = jewelryGroupRef.current;
+    group.clear();
+
+    if (!jewelryGlbUrl) {
+      const fallback = new THREE.Mesh(
+        new THREE.SphereGeometry(3.8, 24, 24),
+        new THREE.MeshStandardMaterial(METAL_COLORS[metalFinish])
+      );
+      group.add(fallback);
+      return;
+    }
+
+    loader.load(jewelryGlbUrl, (gltf) => {
+      gltf.scene.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          (child as THREE.Mesh).material = new THREE.MeshStandardMaterial(METAL_COLORS[metalFinish]);
+        }
+      });
+      group.add(gltf.scene);
+    });
+  }, [jewelryGlbUrl, metalFinish]);
+
+  // Align jewelry to 6-DoF ear anchor + user fine-tune nudges
+  useEffect(() => {
+    const group = jewelryGroupRef.current;
+    if (!anchor) return;
+    const [px, py, pz] = anchor.position_xyz;
+    group.position.set(px + offsetMm[0], py + offsetMm[1], pz + offsetMm[2]);
+
+    const normal = new THREE.Vector3(...anchor.normal_xyz).normalize();
+    const up = new THREE.Vector3(...anchor.up_xyz).normalize();
+    const right = new THREE.Vector3().crossVectors(up, normal).normalize();
+    const rotMat = new THREE.Matrix4().makeBasis(right, up, normal);
+    group.quaternion.setFromRotationMatrix(rotMat);
+  }, [anchor, offsetMm]);
+
+  // Camera Presets
+  useEffect(() => {
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!camera || !controls) return;
+
+    const presets: Record<CameraPreset, [number, number, number]> = {
+      front: [0, 0, 340],
+      left_ear: [-230, -5, 35],
+      right_ear: [230, -5, 35],
+      three_quarter: [-170, 20, 250],
+    };
+    camera.position.set(...presets[cameraPreset]);
+    controls.target.set(0, -5, 0);
+    controls.update();
+  }, [cameraPreset]);
+
+  // Option A: Interactive Raycast Landmark Picker
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!pickLandmarkMode || !onPickPoint || !cameraRef.current || !containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const ndc = new THREE.Vector2(
+      ((e.clientX - rect.left) / rect.width) * 2 - 1,
+      -((e.clientY - rect.top) / rect.height) * 2 + 1
+    );
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(ndc, cameraRef.current);
+    const hits = raycaster.intersectObjects(headGroupRef.current.children, true);
+    if (hits.length > 0) {
+      const p = hits[0].point;
+      onPickPoint([Number(p.x.toFixed(2)), Number(p.y.toFixed(2)), Number(p.z.toFixed(2))]);
+    }
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      onPointerDown={handlePointerDown}
+      style={{
+        width: "100%",
+        height: "620px",
+        borderRadius: "12px",
+        overflow: "hidden",
+        cursor: pickLandmarkMode ? "crosshair" : "grab",
+      }}
+    />
+  );
+}
