@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import TryOnCanvas, { CameraPreset, MetalFinish } from "@/components/TryOnCanvas";
 import {
   API_BASE,
@@ -29,6 +29,10 @@ async function waitForReconstruction(
 }
 
 export default function StudioPage() {
+  const captureVideoRef = useRef<HTMLVideoElement | null>(null);
+  const captureStreamRef = useRef<MediaStream | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordingChunksRef = useRef<Blob[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [headGlbUrl, setHeadGlbUrl] = useState<string | null>(null);
   const [anchors, setAnchors] = useState<EarAnchorsResponse | null>(null);
@@ -43,6 +47,161 @@ export default function StudioPage() {
   const [consent, setConsent] = useState(false);
   const [jobStatus, setJobStatus] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
+  const [cameraActive, setCameraActive] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+
+  useEffect(() => {
+    return () => {
+      const recorder = recorderRef.current;
+      if (recorder?.state === "recording") {
+        recorder.ondataavailable = null;
+        recorder.onstop = null;
+        recorder.stop();
+      }
+      captureStreamRef.current?.getTracks().forEach((track) => track.stop());
+    };
+  }, []);
+
+  useEffect(() => {
+    if (recordingSeconds >= 60 && recorderRef.current?.state === "recording") {
+      recorderRef.current.stop();
+    }
+  }, [recordingSeconds]);
+
+  useEffect(() => {
+    if (!recording) return;
+    const timer = window.setInterval(() => {
+      setRecordingSeconds((seconds) => seconds + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [recording]);
+
+  const startCamera = async () => {
+    setErrorMessage("");
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setErrorMessage("Camera capture is not available in this browser.");
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: "user",
+          width: { ideal: 1024, max: 1024 },
+          height: { ideal: 768, max: 1024 },
+        },
+      });
+      captureStreamRef.current = stream;
+      if (!captureVideoRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        captureStreamRef.current = null;
+        throw new Error("Camera preview could not be initialized.");
+      }
+      captureVideoRef.current.srcObject = stream;
+      await captureVideoRef.current.play();
+      setCameraActive(true);
+      setJobStatus("Camera ready. Capture a photo or record a short turntable video.");
+    } catch (error) {
+      captureStreamRef.current?.getTracks().forEach((track) => track.stop());
+      captureStreamRef.current = null;
+      setCameraActive(false);
+      setErrorMessage(error instanceof Error ? error.message : "Could not access the camera.");
+    }
+  };
+
+  const stopCamera = () => {
+    captureStreamRef.current?.getTracks().forEach((track) => track.stop());
+    captureStreamRef.current = null;
+    if (captureVideoRef.current) captureVideoRef.current.srcObject = null;
+    setCameraActive(false);
+    setJobStatus("");
+  };
+
+  const capturePhoto = () => {
+    const video = captureVideoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setErrorMessage("Wait for the camera preview before capturing.");
+      return;
+    }
+
+    const scale = Math.min(1, 1024 / Math.max(video.videoWidth, video.videoHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
+    const context = canvas.getContext("2d");
+    if (!context) {
+      setErrorMessage("Could not prepare the captured photo.");
+      return;
+    }
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        setErrorMessage("Could not encode the captured photo.");
+        return;
+      }
+      const file = new File([blob], `jewelfit_capture_${Date.now()}.jpg`, {
+        type: "image/jpeg",
+      });
+      setUploadFile(file);
+      setErrorMessage("");
+      setJobStatus("Photo captured locally. Confirm consent, then upload it for reconstruction.");
+    }, "image/jpeg", 0.92);
+  };
+
+  const startRecording = () => {
+    const stream = captureStreamRef.current;
+    if (!stream || !("MediaRecorder" in window)) {
+      setErrorMessage("Video recording is not supported by this browser.");
+      return;
+    }
+
+    try {
+      const mimeType = [
+        "video/webm;codecs=vp8",
+        "video/webm",
+        "video/mp4",
+      ].find((candidate) => MediaRecorder.isTypeSupported(candidate));
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      recordingChunksRef.current = [];
+      recorder.ondataavailable = (event) => {
+        if (event.data.size) recordingChunksRef.current.push(event.data);
+      };
+      recorder.onerror = () => {
+        setErrorMessage("Camera recording failed. Try capturing a photo instead.");
+      };
+      recorder.onstop = () => {
+        const type = recorder.mimeType || "video/webm";
+        const videoFile = new File(
+          recordingChunksRef.current,
+          `jewelfit_capture_${Date.now()}.${type.includes("mp4") ? "mp4" : "webm"}`,
+          { type }
+        );
+        recorderRef.current = null;
+        setRecording(false);
+        setRecordingSeconds(0);
+        if (!videoFile.size) {
+          setErrorMessage("The camera recording was empty.");
+          return;
+        }
+        if (videoFile.size > 250 * 1024 * 1024) {
+          setErrorMessage("Recording exceeded 250 MB. Try a shorter video.");
+          return;
+        }
+        setUploadFile(videoFile);
+        setErrorMessage("");
+        setJobStatus("Video captured locally. Confirm consent, then upload it for reconstruction.");
+      };
+      recorder.start(500);
+      recorderRef.current = recorder;
+      setRecordingSeconds(0);
+      setRecording(true);
+      setJobStatus("Recording. Slowly turn your head to show both sides.");
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Could not start camera recording.");
+    }
+  };
 
   const handleRunDemo = async () => {
     setLoading(true);
@@ -172,11 +331,63 @@ export default function StudioPage() {
         <button
           type="button"
           onClick={handleUpload}
-          disabled={loading || !uploadFile || !consent}
+          disabled={loading || recording || !uploadFile || !consent}
           style={{ padding: "10px 16px", borderRadius: 8 }}
         >
           {loading ? "Processing..." : "Upload & Reconstruct"}
         </button>
+        <div style={{ flexBasis: "100%", borderTop: "1px solid #30363d", paddingTop: 12 }}>
+          <p style={{ margin: "0 0 10px", fontSize: 13 }}>
+            Or capture yourself live. Camera access stays in this browser until you upload.
+          </p>
+          <video
+            ref={captureVideoRef}
+            autoPlay
+            muted
+            playsInline
+            aria-label="Live camera preview"
+            style={{
+              display: cameraActive ? "block" : "none",
+              width: "min(100%, 480px)",
+              maxHeight: 320,
+              marginBottom: 10,
+              borderRadius: 8,
+              background: "#0b0d11",
+              transform: "scaleX(-1)",
+            }}
+          />
+          {!cameraActive ? (
+            <button type="button" onClick={startCamera} disabled={loading}>
+              Start live camera
+            </button>
+          ) : (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              <button type="button" onClick={capturePhoto} disabled={recording || loading}>
+                Capture photo
+              </button>
+              {recording ? (
+                <button
+                  type="button"
+                  onClick={() => recorderRef.current?.stop()}
+                  disabled={loading}
+                >
+                  Stop recording ({recordingSeconds}s)
+                </button>
+              ) : (
+                <button type="button" onClick={startRecording} disabled={loading}>
+                  Record turntable video (max 60s)
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={stopCamera}
+                disabled={recording || loading}
+              >
+                Turn camera off
+              </button>
+            </div>
+          )}
+        </div>
         {jobStatus && <p role="status" style={{ flexBasis: "100%", margin: 0 }}>{jobStatus}</p>}
         {errorMessage && (
           <p role="alert" style={{ flexBasis: "100%", margin: 0, color: "#fca5a5" }}>
