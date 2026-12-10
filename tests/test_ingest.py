@@ -22,3 +22,17 @@ def test_synthetic_generation_and_blur_filtering(tmp_path):
     assert metrics["total_candidates"] == 10
     assert metrics["accepted_count"] == 8
     assert metrics["rejected_count"] == 2
+
+
+def test_ingest_accepts_a_single_photo(tmp_path):
+    photo_path = tmp_path / "portrait.png"
+    pixels = np.random.default_rng(42).integers(
+        40, 210, size=(240, 320, 3), dtype=np.uint8
+    )
+    Image.fromarray(pixels).save(photo_path)
+
+    metrics = ingest_media(photo_path, tmp_path / "photo_run", max_frames=8)
+
+    assert metrics["total_candidates"] == 1
+    assert metrics["accepted_count"] == 1
+    assert (tmp_path / "photo_run" / "selected_views" / "view_000.png").is_file()

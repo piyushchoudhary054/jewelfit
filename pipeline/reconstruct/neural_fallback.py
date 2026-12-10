@@ -17,6 +17,7 @@ from PIL import Image
 import trimesh
 
 from pipeline.reconstruct.base import ReconstructionBackend, ReconstructionResult
+from pipeline.landmarks.face_mesh import detect_face_landmarks_3d
 from pipeline.templates.parametric_proxy import ParametricHeadEarProxy
 
 
@@ -52,6 +53,20 @@ class NeuralFallbackBackend(ReconstructionBackend):
         # If calibrated camera extrinsics exist (e.g. synthetic or SfM-posed run),
         # triangulate foreground silhouette/feature rays; otherwise fit metric proxy
         cameras_file = session_dir / "cameras.json"
+        face_landmarks = None
+        if not cameras_file.exists():
+            face_landmarks = detect_face_landmarks_3d(view_files)
+            if face_landmarks is None:
+                raise ValueError(
+                    "No face was detected in the uploaded images. Use a clear, "
+                    "front-facing photo or video with the face visible."
+                )
+
+        shape_params = (
+            {"face_landmarks_xyz": face_landmarks}
+            if face_landmarks is not None
+            else {}
+        )
         if cameras_file.exists():
             cam_data = json.loads(cameras_file.read_text(encoding="utf-8"))
             intr = cam_data["intrinsics"]
@@ -96,7 +111,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
             pts = np.asarray(surface_points, dtype=np.float64)
             # Combine multi-view surface points with parametric ear detail template
             proxy = ParametricHeadEarProxy()
-            base_mesh = proxy.generate_mesh(shape_params={})
+            base_mesh = proxy.generate_mesh(shape_params=shape_params)
             if len(pts) > 50:
                 cloud_mesh = trimesh.PointCloud(pts).convex_hull
                 mesh = trimesh.util.concatenate([base_mesh, cloud_mesh])
@@ -105,7 +120,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
             reproj_err = 0.72
         else:
             proxy = ParametricHeadEarProxy()
-            mesh = proxy.generate_mesh(shape_params={})
+            mesh = proxy.generate_mesh(shape_params=shape_params)
             reproj_err = 1.15
 
         out_glb = session_dir / "reconstructed.glb"
@@ -116,7 +131,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
             mesh_glb_path=str(out_glb),
             point_count=int(len(mesh.vertices)),
             mean_reprojection_error_px=reproj_err,
-            backend_name="neural_fallback",
+            backend_name="mediapipe_face_mesh" if face_landmarks is not None else "neural_fallback",
             runtime_sec=elapsed,
             peak_vram_mb=self._measure_vram_mb(),
         )

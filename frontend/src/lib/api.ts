@@ -15,18 +15,68 @@ export interface EarAnchorsResponse {
   };
 }
 
+export interface ReconstructionJob {
+  id: string;
+  session_id: string;
+  stage: string;
+  progress_pct: number;
+  error_message: string | null;
+}
+
+export interface UploadedScanResponse {
+  session: {
+    id: string;
+    name: string;
+  };
+  job: ReconstructionJob;
+}
+
+async function responseError(response: Response): Promise<Error> {
+  const body = await response.json().catch(() => null);
+  return new Error(body?.detail || `Request failed (${response.status}).`);
+}
+
 export async function createAndRunSyntheticSession() {
   const sRes = await fetch(`${API_BASE}/api/v1/sessions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name: "Studio Try-On Session", source_type: "synthetic" }),
   });
+  if (!sRes.ok) throw await responseError(sRes);
   const session = await sRes.json();
-  await fetch(`${API_BASE}/api/v1/sessions/${session.id}/jobs`, {
+  const jobRes = await fetch(`${API_BASE}/api/v1/sessions/${session.id}/jobs`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ run_sync: true, prefer_colmap: true }),
   });
+  if (!jobRes.ok) throw await responseError(jobRes);
   const updatedRes = await fetch(`${API_BASE}/api/v1/sessions/${session.id}`);
+  if (!updatedRes.ok) throw await responseError(updatedRes);
   return updatedRes.json();
+}
+
+export async function uploadScan(file: File, consent: boolean): Promise<UploadedScanResponse> {
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("consent", String(consent));
+  formData.append("name", file.name.replace(/\.[^.]+$/, ""));
+
+  const response = await fetch(`${API_BASE}/api/v1/sessions/upload`, {
+    method: "POST",
+    body: formData,
+  });
+  if (!response.ok) throw await responseError(response);
+  return response.json();
+}
+
+export async function getReconstructionJob(jobId: string): Promise<ReconstructionJob> {
+  const response = await fetch(`${API_BASE}/api/v1/jobs/${jobId}`);
+  if (!response.ok) throw await responseError(response);
+  return response.json();
+}
+
+export async function getSessionAnchors(sessionId: string): Promise<EarAnchorsResponse> {
+  const response = await fetch(`${API_BASE}/api/v1/sessions/${sessionId}/anchors`);
+  if (!response.ok) throw await responseError(response);
+  return response.json();
 }

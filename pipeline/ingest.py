@@ -69,26 +69,51 @@ def ingest_media(
             p for p in search_root.iterdir() if p.is_file() and p.suffix.lower() in exts
         )
     elif input_path.is_file():
-        # Extract frames from video using cv2 if available
-        try:
-            import cv2  # type: ignore
+        image_extensions = {".png", ".jpg", ".jpeg", ".webp"}
+        if input_path.suffix.lower() in image_extensions:
+            candidate_images = [input_path]
+        else:
+            try:
+                import cv2  # type: ignore
+            except ImportError as exc:
+                raise RuntimeError(
+                    "OpenCV (`opencv-python-headless`) is required for video input."
+                ) from exc
 
             cap = cv2.VideoCapture(str(input_path))
+            if not cap.isOpened():
+                cap.release()
+                raise ValueError(f"Could not read uploaded video: {input_path.name}")
+
             raw_dir = output_dir / "raw_video_frames"
             raw_dir.mkdir(parents=True, exist_ok=True)
-            idx = 0
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                if idx % 3 == 0:
-                    out_f = raw_dir / f"vid_{idx:05d}.png"
-                    cv2.imwrite(str(out_f), frame)
-                    candidate_images.append(out_f)
-                idx += 1
+            frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if frame_count > 0:
+                frame_indices = np.linspace(
+                    0, frame_count - 1, min(frame_count, max_frames), dtype=int
+                )
+                for idx in frame_indices:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+                    ok, frame = cap.read()
+                    if not ok:
+                        continue
+                    out_f = raw_dir / f"vid_{int(idx):05d}.png"
+                    if cv2.imwrite(str(out_f), frame):
+                        candidate_images.append(out_f)
+            else:
+                idx = 0
+                while len(candidate_images) < max_frames:
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                    if idx % 3 == 0:
+                        out_f = raw_dir / f"vid_{idx:05d}.png"
+                        if cv2.imwrite(str(out_f), frame):
+                            candidate_images.append(out_f)
+                    idx += 1
             cap.release()
-        except ImportError as exc:
-            raise RuntimeError("OpenCV (`opencv-python-headless`) is required for video input.") from exc
+            if not candidate_images:
+                raise ValueError(f"No readable frames found in uploaded video: {input_path.name}")
     else:
         raise FileNotFoundError(f"Input path does not exist: {input_path}")
 

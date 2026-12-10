@@ -43,3 +43,8 @@ npm install
 npm run dev
 ```
 Open `http://localhost:3000` to inspect the 3D ear scan, place or adjust ear landmarks (Option A), and preview 3D earrings and ear cuffs.
+
+### Reconstruct a real face
+Choose a clear, front-facing photo or turntable video (up to 250 MB), confirm the local-processing consent, and select **Upload & Reconstruct**. The original media stays under `storage/samples/`; generated meshes and anchors are kept under `storage/runs/`. Uploaded samples are not served from the static storage route.
+
+For uncalibrated photos/videos, the backend fits the detailed head-and-ear proxy to MediaPipe's 3D face landmarks. On the first such reconstruction, it downloads the official 3.8 MB Face Landmarker model to `models/face_landmarker.task`; the model is reused locally afterward. MediaPipe does not identify anatomical ear points, so use the interactive landmark picker to fine-tune jewelry placement on a real ear.

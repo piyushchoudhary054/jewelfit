@@ -42,6 +42,11 @@ class JobOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class SessionUploadOut(BaseModel):
+    session: SessionOut
+    job: JobOut
+
+
 class AssetOut(BaseModel):
     id: str
     name: str

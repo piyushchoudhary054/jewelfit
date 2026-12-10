@@ -2,7 +2,31 @@
 
 import React, { useState } from "react";
 import TryOnCanvas, { CameraPreset, MetalFinish } from "@/components/TryOnCanvas";
-import { API_BASE, createAndRunSyntheticSession, EarAnchorsResponse } from "@/lib/api";
+import {
+  API_BASE,
+  createAndRunSyntheticSession,
+  EarAnchorsResponse,
+  getReconstructionJob,
+  getSessionAnchors,
+  ReconstructionJob,
+  uploadScan,
+} from "@/lib/api";
+
+async function waitForReconstruction(
+  jobId: string,
+  onProgress: (job: ReconstructionJob) => void
+): Promise<void> {
+  for (let attempt = 0; attempt < 300; attempt += 1) {
+    const job = await getReconstructionJob(jobId);
+    onProgress(job);
+    if (job.stage === "completed") return;
+    if (job.stage === "failed") {
+      throw new Error(job.error_message || "Reconstruction failed.");
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 1000));
+  }
+  throw new Error("Reconstruction is taking longer than expected. Check the job status and try again.");
+}
 
 export default function StudioPage() {
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -15,15 +39,52 @@ export default function StudioPage() {
   const [offsetMm, setOffsetMm] = useState<[number, number, number]>([0, 0, 0]);
   const [pickLandmarkMode, setPickLandmarkMode] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [consent, setConsent] = useState(false);
+  const [jobStatus, setJobStatus] = useState("");
+  const [errorMessage, setErrorMessage] = useState("");
 
   const handleRunDemo = async () => {
     setLoading(true);
+    setErrorMessage("");
     try {
       const session = await createAndRunSyntheticSession();
       setSessionId(session.id);
       setHeadGlbUrl(`${API_BASE}/storage/runs/${session.id}/reconstructed.glb`);
-      const aRes = await fetch(`${API_BASE}/api/v1/sessions/${session.id}/anchors`);
-      setAnchors(await aRes.json());
+      setAnchors(await getSessionAnchors(session.id));
+      setJobStatus("Synthetic reconstruction complete.");
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Could not run the synthetic scan.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleUpload = async () => {
+    if (!uploadFile || !consent) return;
+    if (uploadFile.size > 250 * 1024 * 1024) {
+      setErrorMessage("Choose a photo or video smaller than 250 MB.");
+      return;
+    }
+
+    setLoading(true);
+    setErrorMessage("");
+    setJobStatus("Uploading media...");
+    try {
+      const { session, job } = await uploadScan(uploadFile, consent);
+      setSessionId(session.id);
+      setJobStatus("Upload saved locally. Reconstructing the face...");
+      await waitForReconstruction(job.id, (currentJob) => {
+        setJobStatus(
+          `Reconstruction ${currentJob.stage} (${currentJob.progress_pct}%).`
+        );
+      });
+      setHeadGlbUrl(`${API_BASE}/storage/runs/${session.id}/reconstructed.glb`);
+      setAnchors(await getSessionAnchors(session.id));
+      setJobStatus("Face reconstruction complete. Adjust the ear anchor if needed.");
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Could not reconstruct this upload.");
+      setJobStatus("");
     } finally {
       setLoading(false);
     }
@@ -72,6 +133,57 @@ export default function StudioPage() {
           {loading ? "Reconstructing..." : "Run Synthetic Ear Scan"}
         </button>
       </header>
+
+      <section
+        aria-label="Upload a face photo or video"
+        style={{
+          marginBottom: 20,
+          padding: 16,
+          borderRadius: 12,
+          background: "#161b22",
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 12,
+        }}
+      >
+        <label style={{ flex: "1 1 260px" }}>
+          <span style={{ display: "block", marginBottom: 6, fontSize: 13 }}>
+            Upload a clear, front-facing photo or turntable video (max 250 MB)
+          </span>
+          <input
+            type="file"
+            accept="image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/x-msvideo,video/x-matroska,video/webm"
+            onChange={(event) => {
+              setUploadFile(event.target.files?.[0] ?? null);
+              setErrorMessage("");
+            }}
+          />
+        </label>
+        <label style={{ flex: "1 1 320px", fontSize: 12, color: "#cbd5e1" }}>
+          <input
+            type="checkbox"
+            checked={consent}
+            onChange={(event) => setConsent(event.target.checked)}
+            style={{ marginRight: 8 }}
+          />
+          I consent to local processing. My media is stored on this machine and is not sent to a third party.
+        </label>
+        <button
+          type="button"
+          onClick={handleUpload}
+          disabled={loading || !uploadFile || !consent}
+          style={{ padding: "10px 16px", borderRadius: 8 }}
+        >
+          {loading ? "Processing..." : "Upload & Reconstruct"}
+        </button>
+        {jobStatus && <p role="status" style={{ flexBasis: "100%", margin: 0 }}>{jobStatus}</p>}
+        {errorMessage && (
+          <p role="alert" style={{ flexBasis: "100%", margin: 0, color: "#fca5a5" }}>
+            {errorMessage}
+          </p>
+        )}
+      </section>
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 300px", gap: 20 }}>
         <TryOnCanvas

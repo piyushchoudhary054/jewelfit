@@ -3,6 +3,7 @@
 import React, { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type { AnchorFrame } from "@/lib/api";
 
@@ -66,6 +67,20 @@ export default function TryOnCanvas({
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     container.appendChild(renderer.domElement);
 
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const roomEnvironment = new RoomEnvironment();
+    const environmentTexture = pmremGenerator.fromScene(roomEnvironment, 0.04).texture;
+    scene.environment = environmentTexture;
+    scene.environmentIntensity = 1.2;
+    roomEnvironment.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose();
+        const materials = Array.isArray(child.material) ? child.material : [child.material];
+        materials.forEach((material) => material.dispose());
+      }
+    });
+    pmremGenerator.dispose();
+
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controlsRef.current = controls;
@@ -101,6 +116,8 @@ export default function TryOnCanvas({
     return () => {
       cancelAnimationFrame(animId);
       window.removeEventListener("resize", onResize);
+      scene.environment = null;
+      environmentTexture.dispose();
       renderer.dispose();
       container.removeChild(renderer.domElement);
     };
@@ -112,14 +129,7 @@ export default function TryOnCanvas({
     const group = headGroupRef.current;
     group.clear();
 
-    if (!headGlbUrl) {
-      const placeholder = new THREE.Mesh(
-        new THREE.SphereGeometry(75, 32, 32),
-        new THREE.MeshStandardMaterial({ color: 0xd9a794, roughness: 0.55 })
-      );
-      group.add(placeholder);
-      return;
-    }
+    if (!headGlbUrl) return;
 
     loader.load(headGlbUrl, (gltf) => {
       gltf.scene.traverse((child) => {
@@ -213,12 +223,31 @@ export default function TryOnCanvas({
       ref={containerRef}
       onPointerDown={handlePointerDown}
       style={{
+        position: "relative",
         width: "100%",
         height: "620px",
         borderRadius: "12px",
         overflow: "hidden",
         cursor: pickLandmarkMode ? "crosshair" : "grab",
       }}
-    />
+    >
+      {!headGlbUrl && (
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            zIndex: 1,
+            display: "grid",
+            placeItems: "center",
+            padding: 24,
+            color: "#94a3b8",
+            textAlign: "center",
+            pointerEvents: "none",
+          }}
+        >
+          Upload a front-facing photo or video to build your 3D head scan.
+        </div>
+      )}
+    </div>
   );
 }

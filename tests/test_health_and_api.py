@@ -1,7 +1,60 @@
 from __future__ import annotations
 
+from io import BytesIO
+from pathlib import Path
+
+from PIL import Image
 from fastapi.testclient import TestClient
 from backend.app.main import app
+
+
+def test_consent_required_and_user_upload_queues_reconstruction(tmp_path, monkeypatch):
+    from backend.app import config
+    from backend.app.api import sessions as sessions_api
+
+    monkeypatch.setattr(config.settings, "storage_dir", tmp_path)
+    monkeypatch.setattr(sessions_api, "run_job_in_background", lambda *_args: None)
+    image_buffer = BytesIO()
+    Image.new("RGB", (64, 64), color=(150, 100, 90)).save(image_buffer, format="PNG")
+    image_bytes = image_buffer.getvalue()
+
+    with TestClient(app) as client:
+        rejected = client.post(
+            "/api/v1/sessions/upload",
+            data={"consent": "false"},
+            files={"file": ("portrait.png", image_bytes, "image/png")},
+        )
+        assert rejected.status_code == 400
+        assert list((tmp_path / "samples").glob("**/*")) == []
+
+        monkeypatch.setattr(sessions_api, "MAX_UPLOAD_BYTES", 2)
+        too_large = client.post(
+            "/api/v1/sessions/upload",
+            data={"consent": "true"},
+            files={"file": ("portrait.png", image_bytes, "image/png")},
+        )
+        assert too_large.status_code == 413
+        assert list((tmp_path / "samples").glob("**/*")) == []
+
+        monkeypatch.setattr(sessions_api, "MAX_UPLOAD_BYTES", 250 * 1024 * 1024)
+        uploaded = client.post(
+            "/api/v1/sessions/upload",
+            data={"consent": "true", "name": "My Portrait"},
+            files={"file": ("portrait.png", image_bytes, "image/png")},
+        )
+        assert uploaded.status_code == 201
+        body = uploaded.json()
+        assert body["session"]["name"] == "My Portrait"
+        assert body["session"]["source_type"] == "images"
+        assert body["job"]["stage"] == "queued"
+
+        stored_path = Path(body["session"]["input_path"])
+        assert stored_path.is_file()
+        assert stored_path.parent == tmp_path / "samples" / body["session"]["id"]
+        assert stored_path.read_bytes() == image_bytes
+        assert client.get(
+            f"/storage/samples/{body['session']['id']}/{stored_path.name}"
+        ).status_code == 404
 
 
 def test_health_and_session_lifecycle(tmp_path, monkeypatch):

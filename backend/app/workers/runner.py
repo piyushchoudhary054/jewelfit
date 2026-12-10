@@ -8,6 +8,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from backend.app.config import settings
+from backend.app.database import SessionLocal
 from backend.app.models import ReconstructionJob, ScanSession
 from pipeline.ingest import ingest_media
 from pipeline.landmarks.ear_anchors import solve_ear_anchors
@@ -15,6 +16,14 @@ from pipeline.landmarks.face_pose import estimate_coarse_head_pose
 from pipeline.reconstruct.colmap_cli import ColmapCudaBackend
 from pipeline.reconstruct.neural_fallback import NeuralFallbackBackend
 from scripts.generate_synthetic_data import generate_synthetic_dataset
+
+
+def run_job_in_background(job_id: str, prefer_colmap: bool = True) -> None:
+    db = SessionLocal()
+    try:
+        execute_reconstruction_job(db, job_id, prefer_colmap=prefer_colmap)
+    finally:
+        db.close()
 
 
 def execute_reconstruction_job(db: Session, job_id: str, prefer_colmap: bool = True) -> ReconstructionJob:
