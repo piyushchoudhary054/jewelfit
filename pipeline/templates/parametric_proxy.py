@@ -6,6 +6,7 @@ import numpy as np
 import trimesh
 from numpy.typing import NDArray
 
+from pipeline.landmarks.face_mesh import FACE_OVAL_INDICES
 from pipeline.templates.base import HeadEarTemplateInterface
 from scripts.generate_synthetic_data import build_head_and_ears
 
@@ -102,14 +103,45 @@ def _fit_face_landmarks(
     mesh.fix_normals()
 
 
-def _remove_occluding_front_faces(mesh: trimesh.Trimesh) -> None:
+def _points_inside_polygon(
+    points: NDArray[np.float64],
+    polygon: NDArray[np.float64],
+) -> NDArray[np.bool_]:
+    x = points[:, 0]
+    y = points[:, 1]
+    inside = np.zeros(len(points), dtype=bool)
+    previous = polygon[-1]
+    for current in polygon:
+        crosses_y = (current[1] > y) != (previous[1] > y)
+        crossing_x = (
+            (previous[0] - current[0])
+            * (y - current[1])
+            / (previous[1] - current[1] + np.finfo(np.float64).eps)
+            + current[0]
+        )
+        inside ^= crosses_y & (x < crossing_x)
+        previous = current
+    return inside
+
+
+def _remove_occluding_front_faces(
+    mesh: trimesh.Trimesh,
+    face_landmarks: NDArray[np.float64],
+) -> None:
     triangles = np.asarray(mesh.vertices, dtype=np.float64)[mesh.faces]
+    face_oval = np.asarray(face_landmarks, dtype=np.float64)[
+        np.asarray(FACE_OVAL_INDICES), :2
+    ]
+    trim_contour = face_oval
+    triangle_centers = triangles[:, :, :2].mean(axis=1)
+    centers_inside_face = _points_inside_polygon(triangle_centers, trim_contour)
+    vertices_inside_face = _points_inside_polygon(
+        triangles[:, :, :2].reshape(-1, 2),
+        trim_contour,
+    ).reshape(-1, 3).any(axis=1)
     remove_faces = (
         (triangles[:, :, 2].max(axis=1) > 10.0)
-        & (triangles[:, :, 0].max(axis=1) > -72.0)
-        & (triangles[:, :, 0].min(axis=1) < 72.0)
-        & (triangles[:, :, 1].max(axis=1) > -98.0)
-        & (triangles[:, :, 1].min(axis=1) < 88.0)
+        & (centers_inside_face | vertices_inside_face)
     )
     mesh.update_faces(~remove_faces)
     mesh.remove_unreferenced_vertices()
@@ -139,7 +171,10 @@ class ParametricHeadEarProxy(HeadEarTemplateInterface):
                     mesh,
                     np.asarray(face_landmarks, dtype=np.float64),
                 )
-                _remove_occluding_front_faces(mesh)
+                _remove_occluding_front_faces(
+                    mesh,
+                    np.asarray(face_landmarks, dtype=np.float64),
+                )
         if shape_params and "scale" in shape_params:
             mesh.apply_scale(float(shape_params["scale"]))
         return mesh

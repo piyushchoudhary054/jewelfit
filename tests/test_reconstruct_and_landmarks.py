@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import numpy as np
+import struct
 import trimesh
 from pathlib import Path
 from PIL import Image
@@ -9,11 +10,15 @@ import pytest
 
 from pipeline.ingest import ingest_media
 from pipeline.landmarks.ear_anchors import solve_ear_anchors
-from pipeline.landmarks.face_mesh import FaceLandmarkObservation, _face_mesh_triangles
-from pipeline.reconstruct.face_texture import (
+from pipeline.landmarks.face_mesh import (
     FACE_OVAL_INDICES,
+    FaceLandmarkObservation,
+    _face_mesh_triangles,
+)
+from pipeline.reconstruct.face_texture import (
     SKIN_SAMPLE_INDICES,
     apply_face_texture,
+    clamp_glb_texture_wrapping,
 )
 from pipeline.reconstruct.neural_fallback import NeuralFallbackBackend
 from scripts.generate_synthetic_data import generate_synthetic_dataset
@@ -25,13 +30,38 @@ def _face_landmarks():
     points = np.column_stack(
         (55.0 * np.cos(angles), 23.0 + 72.0 * np.sin(angles), 8.0 * np.cos(angles))
     )
+    for ordinal, index in enumerate(FACE_OVAL_INDICES):
+        angle = 2.0 * np.pi * ordinal / len(FACE_OVAL_INDICES)
+        points[index] = [
+            55.0 * np.cos(angle),
+            23.0 + 72.0 * np.sin(angle),
+            8.0 * np.cos(angle),
+        ]
     points[33] = [-31.5, 23.0, 0.0]
     points[263] = [31.5, 23.0, 0.0]
     points[1] = [0.0, 2.0, 18.0]
     return points
 
 
+def _inside_polygon(points, polygon):
+    inside = np.zeros(len(points), dtype=bool)
+    previous = polygon[-1]
+    for current in polygon:
+        crosses_y = (current[1] > points[:, 1]) != (previous[1] > points[:, 1])
+        crossing_x = (
+            (previous[0] - current[0])
+            * (points[:, 1] - current[1])
+            / (previous[1] - current[1] + np.finfo(float).eps)
+            + current[0]
+        )
+        inside ^= crosses_y & (points[:, 0] < crossing_x)
+        previous = current
+    return inside
+
+
 def _face_observation(image_path: Path):
+    import mediapipe as mp
+
     normalized = np.zeros((478, 3), dtype=np.float64)
     angles = np.linspace(0.0, 2.0 * np.pi, 478, endpoint=False)
     normalized[:, 0] = 0.5 + 0.2 * np.cos(angles)
@@ -52,13 +82,7 @@ def _face_observation(image_path: Path):
         image_path=image_path,
         points_xyz=_face_landmarks(),
         normalized_xyz=normalized,
-        triangles=np.column_stack(
-            (
-                np.zeros(476, dtype=np.int32),
-                np.arange(1, 477, dtype=np.int32),
-                np.arange(2, 478, dtype=np.int32),
-            )
-        ),
+        triangles=_face_mesh_triangles(mp),
         eye_center_px=eye_center_px,
         pixels_per_mm_x=1.0 / scale,
         pixels_per_mm_y=1.0 / scale,
@@ -88,7 +112,7 @@ def test_mediapipe_tessellation_covers_face_landmark_indices():
     assert triangles.max() < 478
 
 
-def test_face_texture_projects_photo_and_blends_skin_uvs(tmp_path):
+def test_face_texture_projects_photo_and_closes_feature_openings(tmp_path):
     photo_path = tmp_path / "face.png"
     Image.new("RGB", (256, 256), color=(150, 100, 90)).save(photo_path)
     observation = _face_observation(photo_path)
@@ -112,34 +136,50 @@ def test_face_texture_projects_photo_and_blends_skin_uvs(tmp_path):
     scene = apply_face_texture(shell_mesh, observation)
     shell = scene.geometry["skin_head_ears"]
     face = scene.geometry["mediapipe_face"]
-    bridge = scene.geometry["face_shell_blend"]
 
     assert np.allclose(face.visual.uv, observation.normalized_xyz[:, :2])
+    assert np.all((face.visual.uv >= 0.0) & (face.visual.uv <= 1.0))
     assert np.allclose(
         face.vertices - observation.points_xyz,
         np.tile([0.0, 0.0, 3.0], (len(face.vertices), 1)),
     )
-    assert len(bridge.faces) > 0
-    assert np.allclose(shell.visual.material.baseColorFactor[:3], [160, 100, 80])
+    assert "face_shell_blend" not in scene.geometry
+    assert sum(name.startswith("eye_cap") for name in scene.geometry) == 2
+    assert any(name.startswith("mouth_cap") for name in scene.geometry)
+    assert np.allclose(shell.visual.material.baseColorFactor[:3], [166, 92, 74])
+    for geometry in scene.geometry.values():
+        geometry_uvs = getattr(geometry.visual, "uv", None)
+        if geometry_uvs is not None:
+            assert np.all((geometry_uvs >= 0.0) & (geometry_uvs <= 1.0))
 
     shell_triangles = shell.vertices[shell.faces]
-    occlusion_region = (
+    face_oval = observation.points_xyz[np.asarray(FACE_OVAL_INDICES), :2]
+    trim_contour = face_oval
+    shell_centers = shell_triangles[:, :, :2].mean(axis=1)
+    in_front_face = (
         (shell_triangles[:, :, 2].max(axis=1) > 10.0)
-        & (shell_triangles[:, :, 0].max(axis=1) > -72.0)
-        & (shell_triangles[:, :, 0].min(axis=1) < 72.0)
-        & (shell_triangles[:, :, 1].max(axis=1) > -98.0)
-        & (shell_triangles[:, :, 1].min(axis=1) < 88.0)
+        & _inside_polygon(shell_centers, trim_contour)
     )
-    assert not np.any(occlusion_region)
+    assert not np.any(in_front_face)
+    assert np.any(shell_triangles[:, :, 2].max(axis=1) > 10.0)
 
     glb_path = tmp_path / "textured_head.glb"
     scene.export(glb_path)
+    clamp_glb_texture_wrapping(glb_path)
+    data = glb_path.read_bytes()
+    json_length, json_type = struct.unpack_from("<II", data, 12)
+    assert json_type == 0x4E4F534A
+    gltf = json.loads(data[20 : 20 + json_length].decode("utf-8").rstrip(" \0"))
+    assert all(
+        sampler["wrapS"] == 33071 and sampler["wrapT"] == 33071
+        for sampler in gltf["samplers"]
+    )
     loaded = trimesh.load(glb_path, force="scene")
     loaded_face = loaded.geometry["mediapipe_face"]
     loaded_shell = loaded.geometry["skin_head_ears"]
     assert loaded_face.visual.material.baseColorTexture is not None
     assert np.allclose(loaded_face.visual.uv, observation.normalized_xyz[:, :2])
-    assert np.allclose(loaded_shell.visual.material.baseColorFactor[:3], [160, 100, 80])
+    assert np.allclose(loaded_shell.visual.material.baseColorFactor[:3], [166, 92, 74])
 
 
 def test_neural_fallback_uses_detected_face_landmarks(tmp_path, monkeypatch):
@@ -163,6 +203,13 @@ def test_neural_fallback_uses_detected_face_landmarks(tmp_path, monkeypatch):
     loaded = trimesh.load(result.mesh_glb_path, force="scene")
     assert "mediapipe_face" in loaded.geometry
     assert loaded.geometry["mediapipe_face"].visual.material.baseColorTexture is not None
+    exported = Path(result.mesh_glb_path).read_bytes()
+    json_length, _ = struct.unpack_from("<II", exported, 12)
+    gltf = json.loads(exported[20 : 20 + json_length].decode("utf-8").rstrip(" \0"))
+    assert all(
+        sampler["wrapS"] == 33071 and sampler["wrapT"] == 33071
+        for sampler in gltf["samplers"]
+    )
 
 
 def test_neural_fallback_rejects_uploads_without_a_face(tmp_path, monkeypatch):

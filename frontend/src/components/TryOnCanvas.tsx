@@ -102,6 +102,7 @@ export default function TryOnCanvas({
 
     // Studio 3-point lighting
     scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+    scene.add(new THREE.HemisphereLight(0xfff6ed, 0x7a5c4d, 0.85));
     const key = new THREE.DirectionalLight(0xfff5e8, 1.8);
     key.position.set(160, 220, 240);
     scene.add(key);
@@ -158,8 +159,9 @@ export default function TryOnCanvas({
               material.map.needsUpdate = true;
             }
             material.flatShading = false;
-            material.roughness = 0.65;
-            material.metalness = 0.02;
+            material.roughness = 0.88;
+            material.metalness = 0.0;
+            material.envMapIntensity = 0.2;
             material.needsUpdate = true;
           }
         });

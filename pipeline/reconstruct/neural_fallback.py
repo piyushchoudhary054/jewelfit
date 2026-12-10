@@ -18,7 +18,7 @@ import trimesh
 
 from pipeline.reconstruct.base import ReconstructionBackend, ReconstructionResult
 from pipeline.landmarks.face_mesh import FaceLandmarkObservation, detect_face_observation
-from pipeline.reconstruct.face_texture import apply_face_texture
+from pipeline.reconstruct.face_texture import apply_face_texture, clamp_glb_texture_wrapping
 from pipeline.templates.parametric_proxy import ParametricHeadEarProxy
 
 
@@ -129,6 +129,8 @@ class NeuralFallbackBackend(ReconstructionBackend):
 
         out_glb = session_dir / "reconstructed.glb"
         mesh.export(out_glb)
+        if face_observation is not None:
+            clamp_glb_texture_wrapping(out_glb)
 
         point_count = (
             sum(len(geometry.vertices) for geometry in mesh.geometry.values())

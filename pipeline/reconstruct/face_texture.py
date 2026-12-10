@@ -1,21 +1,25 @@
-"""Build a textured MediaPipe face joined to a skin-toned head and ear shell."""
+"""Build a photo-textured MediaPipe face joined to a skin-toned head shell."""
 
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
+import struct
+import uuid
+
 import numpy as np
 from numpy.typing import NDArray
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image
 import trimesh
 
-from pipeline.landmarks.face_mesh import FaceLandmarkObservation
+from pipeline.landmarks.face_mesh import FACE_OVAL_INDICES, FaceLandmarkObservation
 
 
-FACE_OVAL_INDICES = (
-    10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365,
-    379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93,
-    234, 127, 162, 21, 54, 103, 67, 109,
-)
-SKIN_SAMPLE_INDICES = (10, 123, 352, 205, 425)
+SKIN_SAMPLE_INDICES = (50, 280, 6)
+GLB_MAGIC = b"glTF"
+JSON_CHUNK_TYPE = 0x4E4F534A
+CLAMP_TO_EDGE = 33071
 
 
 def _sample_skin_tone(
@@ -37,23 +41,22 @@ def _sample_skin_tone(
             samples.append(np.median(patch.reshape(-1, 3), axis=0))
     if not samples:
         raise ValueError("Could not sample a skin tone from the detected face.")
-    return np.median(np.asarray(samples), axis=0).astype(np.uint8)
+    median = np.median(np.asarray(samples), axis=0)
+    return np.rint(median * 0.92).clip(0, 255).astype(np.uint8)
 
 
-def _trace_boundary_loop(mesh: trimesh.Trimesh) -> NDArray[np.int64]:
-    edges, counts = np.unique(mesh.edges_sorted, axis=0, return_counts=True)
-    boundary_edges = edges[counts == 1]
-    if len(boundary_edges) < 3:
-        raise ValueError("The trimmed head shell has no usable front boundary.")
-
+def _triangle_boundary_loops(faces: NDArray[np.int64]) -> list[NDArray[np.int64]]:
+    edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+    unique_edges, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+    boundary_edges = unique_edges[counts == 1]
     adjacency: dict[int, set[int]] = {}
     for first, second in boundary_edges:
         adjacency.setdefault(int(first), set()).add(int(second))
         adjacency.setdefault(int(second), set()).add(int(first))
     if any(len(neighbors) != 2 for neighbors in adjacency.values()):
-        raise ValueError("The trimmed head shell front boundary is not a closed ring.")
+        raise ValueError("MediaPipe face mesh contains an open or branching boundary.")
 
-    loops: list[list[int]] = []
+    loops: list[NDArray[np.int64]] = []
     unvisited = set(adjacency)
     while unvisited:
         start = min(unvisited)
@@ -69,91 +72,56 @@ def _trace_boundary_loop(mesh: trimesh.Trimesh) -> NDArray[np.int64]:
             if following == start:
                 break
             if following in loop:
-                raise ValueError("The trimmed head shell front boundary self-intersects.")
+                raise ValueError("MediaPipe face mesh boundary self-intersects.")
             loop.append(following)
             previous, current = current, following
         unvisited.difference_update(loop)
-        loops.append(loop)
-
-    vertices = np.asarray(mesh.vertices, dtype=np.float64)
-
-    def projected_area(loop: list[int]) -> float:
-        points = vertices[loop, :2]
-        following = np.roll(points, -1, axis=0)
-        return float(
-            abs(np.sum(points[:, 0] * following[:, 1] - following[:, 0] * points[:, 1]))
-            * 0.5
-        )
-
-    return np.asarray(max(loops, key=projected_area), dtype=np.int64)
+        loops.append(np.asarray(loop, dtype=np.int64))
+    return loops
 
 
-def _resample_closed_loop(
-    points: NDArray[np.float64],
-    uvs: NDArray[np.float64],
-    count: int,
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    segment_lengths = np.linalg.norm(np.roll(points, -1, axis=0) - points, axis=1)
-    if np.any(segment_lengths <= 1e-8):
-        raise ValueError("The face boundary contains duplicate consecutive landmarks.")
-    cumulative = np.concatenate(([0.0], np.cumsum(segment_lengths)))
-    samples = np.linspace(0.0, cumulative[-1], count, endpoint=False)
-    segment = np.clip(np.searchsorted(cumulative, samples, side="right") - 1, 0, len(points) - 1)
-    fraction = (samples - cumulative[segment]) / segment_lengths[segment]
-    next_segment = (segment + 1) % len(points)
-    point_samples = (
-        points[segment] * (1.0 - fraction[:, None])
-        + points[next_segment] * fraction[:, None]
-    )
-    uv_samples = (
-        uvs[segment] * (1.0 - fraction[:, None])
-        + uvs[next_segment] * fraction[:, None]
-    )
-    return point_samples, uv_samples
-
-
-def _aligned_face_boundary(
-    face_points: NDArray[np.float64],
-    face_uvs: NDArray[np.float64],
-    shell_boundary: NDArray[np.float64],
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    best_cost = float("inf")
-    best_points: NDArray[np.float64] | None = None
-    best_uvs: NDArray[np.float64] | None = None
-    for reverse in (False, True):
-        ordered_points = face_points if not reverse else face_points[::-1]
-        ordered_uvs = face_uvs if not reverse else face_uvs[::-1]
-        for offset in range(len(ordered_points)):
-            candidate_points = np.roll(ordered_points, -offset, axis=0)
-            candidate_uvs = np.roll(ordered_uvs, -offset, axis=0)
-            points, uvs = _resample_closed_loop(
-                candidate_points,
-                candidate_uvs,
-                len(shell_boundary),
-            )
-            cost = float(np.mean(np.sum((points - shell_boundary) ** 2, axis=1)))
-            if cost < best_cost:
-                best_cost = cost
-                best_points = points
-                best_uvs = uvs
-
-    if best_points is None or best_uvs is None:
-        raise ValueError("Could not align the face boundary with the head shell.")
-    return best_points, best_uvs
-
-
-def _project_shell_uv(
+def _add_feature_caps(
+    scene: trimesh.Scene,
     vertices: NDArray[np.float64],
-    observation: FaceLandmarkObservation,
-    image_size: tuple[int, int],
-) -> NDArray[np.float64]:
-    width, height = image_size
-    u = (observation.eye_center_px[0] + vertices[:, 0] * observation.pixels_per_mm_x) / width
-    v = (
-        observation.eye_center_px[1]
-        - (vertices[:, 1] - 23.0) * observation.pixels_per_mm_y
-    ) / height
-    return np.column_stack((np.clip(u, 0.0, 1.0), np.clip(v, 0.0, 1.0)))
+    faces: NDArray[np.int64],
+    uvs: NDArray[np.float64],
+    material: trimesh.visual.material.PBRMaterial,
+) -> None:
+    loops = _triangle_boundary_loops(faces)
+    outer_boundary = next(
+        (loop for loop in loops if set(loop.tolist()) == set(FACE_OVAL_INDICES)),
+        max(loops, key=len),
+    )
+    for cap_index, loop in enumerate(loop for loop in loops if not np.array_equal(loop, outer_boundary)):
+        cap_boundary = vertices[loop].copy()
+        cap_boundary[:, 2] -= 2.0
+        center = cap_boundary.mean(axis=0)
+        cap_vertices = np.vstack((cap_boundary, center))
+        center_index = len(loop)
+        cap_faces = np.asarray(
+            [
+                (index, (index + 1) % len(loop), center_index)
+                for index in range(len(loop))
+            ],
+            dtype=np.int64,
+        )
+        cap_mesh = trimesh.Trimesh(
+            vertices=cap_vertices,
+            faces=cap_faces,
+            process=False,
+        )
+        if np.mean(cap_mesh.face_normals[:, 2]) < 0.0:
+            cap_mesh.invert()
+        cap_uvs = np.vstack((uvs[loop], uvs[loop].mean(axis=0)))
+        cap_mesh.visual = trimesh.visual.texture.TextureVisuals(
+            uv=np.clip(cap_uvs, 0.0, 1.0),
+            material=material,
+        )
+        if len(loop) == 20:
+            name = "mouth_cap"
+        else:
+            name = "eye_cap"
+        scene.add_geometry(cap_mesh, node_name=name, geom_name=f"{name}_{cap_index}")
 
 
 def apply_face_texture(
@@ -163,9 +131,8 @@ def apply_face_texture(
     with Image.open(observation.image_path) as source:
         image = source.convert("RGB")
 
-    width, height = image.size
     landmarks = observation.normalized_xyz
-    if landmarks.shape[0] != 478 or landmarks.shape[1] != 3:
+    if landmarks.shape != (478, 3):
         raise ValueError("Face texture mapping requires 478 MediaPipe landmarks.")
     if (
         observation.triangles.ndim != 2
@@ -173,129 +140,101 @@ def apply_face_texture(
         or len(observation.triangles) == 0
     ):
         raise ValueError("Face reconstruction requires triangular MediaPipe topology.")
-    if observation.triangles.size and (
-        observation.triangles.min() < 0 or observation.triangles.max() >= len(landmarks)
-    ):
+    if observation.triangles.min() < 0 or observation.triangles.max() >= len(landmarks):
         raise ValueError("MediaPipe face topology references an invalid landmark.")
 
     skin_tone = _sample_skin_tone(image, landmarks)
-    mask = Image.new("L", (width, height), 0)
-    draw = ImageDraw.Draw(mask)
-    draw.polygon(
-        [
-            (
-                int(np.clip(landmarks[index, 0] * width, 0, width - 1)),
-                int(np.clip(landmarks[index, 1] * height, 0, height - 1)),
-            )
-            for index in FACE_OVAL_INDICES
-        ],
-        fill=255,
-    )
-    feather_radius = max(6, int(min(width, height) * 0.025))
-    alpha = (
-        np.asarray(mask.filter(ImageFilter.GaussianBlur(feather_radius)), dtype=np.float32)
-        / 255.0
-    )[:, :, None]
-    pixels = np.asarray(image, dtype=np.float32)
-    skin_canvas = np.broadcast_to(skin_tone, pixels.shape).astype(np.float32)
-    blended_pixels = np.clip(
-        pixels * alpha + skin_canvas * (1.0 - alpha),
-        0,
-        255,
-    ).astype(np.uint8)
-    blended_image = Image.fromarray(blended_pixels, mode="RGB")
-
-    shell_vertices = np.asarray(shell_mesh.vertices, dtype=np.float64)
-    boundary_indices = _trace_boundary_loop(shell_mesh)
-    shell_boundary = shell_vertices[boundary_indices]
     face_vertices = np.asarray(observation.points_xyz, dtype=np.float64).copy()
     face_vertices[:, 2] += 3.0
     face_faces = np.asarray(observation.triangles, dtype=np.int64).copy()
-
-    face_triangle_normals = np.cross(
+    triangle_normals_z = np.cross(
         face_vertices[face_faces[:, 1]] - face_vertices[face_faces[:, 0]],
         face_vertices[face_faces[:, 2]] - face_vertices[face_faces[:, 0]],
-    )
-    if np.median(face_triangle_normals[:, 2]) < 0.0:
+    )[:, 2]
+    if np.median(triangle_normals_z) < 0.0:
         face_faces = face_faces[:, [0, 2, 1]]
-
-    outline_indices = np.asarray(FACE_OVAL_INDICES, dtype=np.int64)
-    face_boundary, face_boundary_uv = _aligned_face_boundary(
-        face_vertices[outline_indices],
-        landmarks[outline_indices, :2],
-        shell_boundary,
-    )
-
-    ring_count = len(shell_boundary)
-    ring_levels = np.linspace(0.0, 1.0, 4)
-    blend_weights = ring_levels * ring_levels * (3.0 - 2.0 * ring_levels)
-    bridge_vertices = np.vstack(
-        [
-            shell_boundary * (1.0 - weight) + face_boundary * weight
-            for weight in blend_weights
-        ]
-    )
-    shell_uv = _project_shell_uv(shell_boundary, observation, (width, height))
-    bridge_uv = np.vstack(
-        [
-            shell_uv * (1.0 - weight) + face_boundary_uv * weight
-            for weight in blend_weights
-        ]
-    )
-    bridge_faces: list[tuple[int, int, int]] = []
-    for level in range(len(ring_levels) - 1):
-        outer_offset = level * ring_count
-        inner_offset = (level + 1) * ring_count
-        for index in range(ring_count):
-            following = (index + 1) % ring_count
-            bridge_faces.append(
-                (outer_offset + index, outer_offset + following, inner_offset + following)
-            )
-            bridge_faces.append(
-                (outer_offset + index, inner_offset + following, inner_offset + index)
-            )
-    bridge_mesh = trimesh.Trimesh(
-        vertices=bridge_vertices,
-        faces=np.asarray(bridge_faces, dtype=np.int64),
-        process=False,
-    )
-    if np.mean(bridge_mesh.face_normals[:, 2]) < 0.0:
-        bridge_mesh.invert()
+    face_uvs = np.clip(landmarks[:, :2], 0.0, 1.0)
 
     skin_material = trimesh.visual.material.PBRMaterial(
         name="sampled_skin",
         baseColorFactor=[int(channel) for channel in skin_tone] + [255],
         metallicFactor=0.0,
-        roughnessFactor=0.65,
+        roughnessFactor=0.88,
     )
     face_material = trimesh.visual.material.PBRMaterial(
         name="captured_face",
         baseColorFactor=[255, 255, 255, 255],
         baseColorTexture=image,
         metallicFactor=0.0,
-        roughnessFactor=0.65,
-    )
-    bridge_material = trimesh.visual.material.PBRMaterial(
-        name="face_shell_blend",
-        baseColorFactor=[255, 255, 255, 255],
-        baseColorTexture=blended_image,
-        metallicFactor=0.0,
-        roughnessFactor=0.65,
+        roughnessFactor=0.88,
     )
 
     shell_mesh.visual = trimesh.visual.texture.TextureVisuals(material=skin_material)
-    face_mesh = trimesh.Trimesh(vertices=face_vertices, faces=face_faces, process=False)
+    face_mesh = trimesh.Trimesh(
+        vertices=face_vertices,
+        faces=face_faces,
+        process=False,
+    )
     face_mesh.visual = trimesh.visual.texture.TextureVisuals(
-        uv=landmarks[:, :2].copy(),
+        uv=face_uvs,
         material=face_material,
     )
-    bridge_mesh.visual = trimesh.visual.texture.TextureVisuals(
-        uv=bridge_uv,
-        material=bridge_material,
-    )
-
     scene = trimesh.Scene()
     scene.add_geometry(shell_mesh, node_name="skin_head_ears", geom_name="skin_head_ears")
     scene.add_geometry(face_mesh, node_name="mediapipe_face", geom_name="mediapipe_face")
-    scene.add_geometry(bridge_mesh, node_name="face_shell_blend", geom_name="face_shell_blend")
+    _add_feature_caps(scene, face_vertices, face_faces, face_uvs, face_material)
     return scene
+
+
+def clamp_glb_texture_wrapping(glb_path: Path) -> None:
+    data = glb_path.read_bytes()
+    if len(data) < 12:
+        raise ValueError(f"Invalid GLB header: {glb_path}")
+    magic, version, declared_length = struct.unpack_from("<4sII", data)
+    if magic != GLB_MAGIC or version != 2 or declared_length != len(data):
+        raise ValueError(f"Invalid GLB container: {glb_path}")
+
+    chunks: list[tuple[int, bytes]] = []
+    offset = 12
+    json_index: int | None = None
+    while offset < len(data):
+        if offset + 8 > len(data):
+            raise ValueError(f"Truncated GLB chunk header: {glb_path}")
+        chunk_length, chunk_type = struct.unpack_from("<II", data, offset)
+        offset += 8
+        chunk_end = offset + chunk_length
+        if chunk_end > len(data):
+            raise ValueError(f"Truncated GLB chunk: {glb_path}")
+        chunks.append((chunk_type, data[offset:chunk_end]))
+        if chunk_type == JSON_CHUNK_TYPE:
+            json_index = len(chunks) - 1
+        offset = chunk_end
+    if json_index is None:
+        raise ValueError(f"GLB has no JSON chunk: {glb_path}")
+
+    document = json.loads(chunks[json_index][1].decode("utf-8").rstrip(" \0"))
+    textures = document.get("textures", [])
+    samplers = document.setdefault("samplers", [])
+    for sampler in samplers:
+        sampler["wrapS"] = CLAMP_TO_EDGE
+        sampler["wrapT"] = CLAMP_TO_EDGE
+    if textures and not samplers:
+        samplers.append({"wrapS": CLAMP_TO_EDGE, "wrapT": CLAMP_TO_EDGE})
+    for texture in textures:
+        texture.setdefault("sampler", 0)
+
+    json_bytes = json.dumps(document, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    json_bytes += b" " * (-len(json_bytes) % 4)
+    chunks[json_index] = (JSON_CHUNK_TYPE, json_bytes)
+    total_length = 12 + sum(8 + len(chunk) for _, chunk in chunks)
+
+    temporary_path = glb_path.with_name(f"{glb_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary_path.open("wb") as output:
+            output.write(struct.pack("<4sII", GLB_MAGIC, version, total_length))
+            for chunk_type, chunk_data in chunks:
+                output.write(struct.pack("<II", len(chunk_data), chunk_type))
+                output.write(chunk_data)
+        os.replace(temporary_path, glb_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
