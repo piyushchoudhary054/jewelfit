@@ -71,7 +71,13 @@ export default function StudioPage() {
     let active = true;
     getJewelryAssets()
       .then((assets) => {
-        if (active) setJewelryAssets(assets);
+        if (!active) return;
+        setJewelryAssets(assets);
+        const defaultAsset = assets.find((asset) => asset.anchor_target === "lobe") ?? assets[0];
+        if (defaultAsset) {
+          setSelectedAssetId(defaultAsset.id);
+          setTarget(defaultAsset.anchor_target);
+        }
       })
       .catch((error: unknown) => {
         if (active) {
@@ -285,10 +291,14 @@ export default function StudioPage() {
     setPickLandmarkMode(false);
   };
 
+  const handleTargetChange = (nextTarget: "lobe" | "helix") => {
+    setTarget(nextTarget);
+    const targetAsset = jewelryAssets.find((asset) => asset.anchor_target === nextTarget);
+    if (targetAsset) setSelectedAssetId(targetAsset.id);
+  };
+
   const activeAnchor = anchors?.ears?.[earSide]?.targets?.[target] ?? null;
-  const targetAssets = jewelryAssets.filter((asset) => asset.anchor_target === target);
-  const selectedAsset =
-    targetAssets.find((asset) => asset.id === selectedAssetId) ?? targetAssets[0] ?? null;
+  const selectedAsset = jewelryAssets.find((asset) => asset.id === selectedAssetId) ?? null;
   const jewelryGlbUrl = selectedAsset
     ? new URL(selectedAsset.glb_url, `${API_BASE}/`).toString()
     : null;
@@ -442,26 +452,41 @@ export default function StudioPage() {
               <button onClick={() => { setEarSide("right"); setCameraPreset("right_ear"); }}>Right Ear</button>
             </div>
             <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
-              <button onClick={() => setTarget("lobe")}>Lobe (Stud)</button>
-              <button onClick={() => setTarget("helix")}>Helix (Cuff)</button>
+              <button
+                aria-pressed={target === "lobe"}
+                onClick={() => handleTargetChange("lobe")}
+              >
+                Lobe
+              </button>
+              <button
+                aria-pressed={target === "helix"}
+                onClick={() => handleTargetChange("helix")}
+              >
+                Helix
+              </button>
             </div>
           </div>
 
           <div>
             <label htmlFor="jewelry-asset" style={{ fontSize: 12, color: "#94a3b8" }}>
-              Jewelry Model
+              Jewelry Design
             </label>
             <select
               id="jewelry-asset"
               value={selectedAsset?.id ?? ""}
-              onChange={(event) => setSelectedAssetId(event.target.value)}
-              disabled={targetAssets.length === 0}
+              onChange={(event) => {
+                const asset = jewelryAssets.find((candidate) => candidate.id === event.target.value);
+                if (!asset) return;
+                setSelectedAssetId(asset.id);
+                setTarget(asset.anchor_target);
+              }}
+              disabled={jewelryAssets.length === 0}
               style={{ width: "100%", marginTop: 6, padding: 6 }}
             >
-              {targetAssets.length === 0 ? (
-                <option value="">No model available for this target</option>
+              {jewelryAssets.length === 0 ? (
+                <option value="">No jewelry models available</option>
               ) : (
-                targetAssets.map((asset) => (
+                jewelryAssets.map((asset) => (
                   <option key={asset.id} value={asset.id}>{asset.name}</option>
                 ))
               )}

@@ -27,6 +27,21 @@ const METAL_COLORS: Record<MetalFinish, { color: number; metalness: number; roug
   rose_gold: { color: 0xe8a598, metalness: 0.93, roughness: 0.2 },
 };
 
+function createGemMaterial(pearl: boolean): THREE.MeshPhysicalMaterial {
+  return new THREE.MeshPhysicalMaterial({
+    color: pearl ? 0xfff7ec : 0xffffff,
+    metalness: 0,
+    roughness: pearl ? 0.14 : 0.04,
+    clearcoat: 1,
+    clearcoatRoughness: pearl ? 0.1 : 0.025,
+    sheen: pearl ? 0.35 : 0,
+    sheenColor: pearl ? 0xffe8d1 : 0xffffff,
+    sheenRoughness: 0.2,
+    ior: pearl ? 1.5 : 2.2,
+    flatShading: false,
+  });
+}
+
 export default function TryOnCanvas({
   headGlbUrl,
   jewelryGlbUrl,
@@ -167,8 +182,23 @@ export default function TryOnCanvas({
         if (!(child instanceof THREE.Mesh)) return;
         child.geometry.computeVertexNormals();
         const sourceMaterials = Array.isArray(child.material) ? child.material : [child.material];
+        sourceMaterials.forEach((material) => {
+          if (material instanceof THREE.MeshStandardMaterial) {
+            material.flatShading = false;
+            material.needsUpdate = true;
+          }
+        });
+        if (child.name.startsWith("pearl_") || child.name.startsWith("gem_")) {
+          const createMaterial = () => createGemMaterial(child.name.startsWith("pearl_"));
+          child.material = Array.isArray(child.material)
+            ? child.material.map(createMaterial)
+            : createMaterial();
+          return;
+        }
+        if (!child.name.startsWith("gold_")) return;
+
         const finish = METAL_COLORS[metalFinish];
-        const materials = sourceMaterials.map((material) => {
+        const applyFinish = (material: THREE.Material) => {
           const adjusted = material instanceof THREE.MeshStandardMaterial
             ? material.clone()
             : new THREE.MeshStandardMaterial();
@@ -178,8 +208,10 @@ export default function TryOnCanvas({
           adjusted.flatShading = false;
           adjusted.needsUpdate = true;
           return adjusted;
-        });
-        child.material = Array.isArray(child.material) ? materials : materials[0];
+        };
+        child.material = Array.isArray(child.material)
+          ? child.material.map(applyFinish)
+          : applyFinish(child.material);
       });
       group.add(gltf.scene);
     });

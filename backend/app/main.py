@@ -44,7 +44,14 @@ app.add_middleware(
 settings.storage_dir.mkdir(parents=True, exist_ok=True)
 run_storage_dir = settings.storage_dir / "runs"
 run_storage_dir.mkdir(parents=True, exist_ok=True)
+asset_storage_dir = settings.storage_dir / "assets"
+asset_storage_dir.mkdir(parents=True, exist_ok=True)
 app.mount("/storage/runs", StaticFiles(directory=str(run_storage_dir)), name="storage-runs")
+app.mount(
+    "/storage/assets",
+    StaticFiles(directory=str(asset_storage_dir)),
+    name="storage-assets",
+)
 
 app.include_router(sessions.router)
 app.include_router(jobs.router)

@@ -75,8 +75,18 @@ def test_health_and_session_lifecycle(tmp_path, monkeypatch):
         assets_res = client.get("/api/v1/assets")
         assert assets_res.status_code == 200
         assets = assets_res.json()
-        assert len(assets) >= 3
-        assert {"stud", "ear_cuff", "hoop"} <= {asset["category"] for asset in assets}
+        expected_assets = {
+            "Royal Jhumka": ("royal_jhumka.glb", "lobe"),
+            "Solitaire Halo Stud": ("solitaire_halo_stud.glb", "lobe"),
+            "Classic Huggie Hoop": ("classic_huggie_hoop.glb", "lobe"),
+            "Sculpted Helix Cuff": ("sculpted_helix_cuff.glb", "helix"),
+        }
+        returned_assets = {asset["name"]: asset for asset in assets}
+        assert expected_assets.keys() <= returned_assets.keys()
+        for name, (filename, target) in expected_assets.items():
+            asset = returned_assets[name]
+            assert asset["anchor_target"] == target
+            assert asset["glb_url"] == f"/storage/assets/{filename}"
         for asset in assets:
             model_res = client.get(asset["glb_url"])
             assert model_res.status_code == 200
