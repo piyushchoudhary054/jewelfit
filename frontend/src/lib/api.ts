@@ -14,6 +14,8 @@ export interface EarAnchorsResponse {
     left: { landmarks: Record<string, AnchorFrame>; targets: Record<string, AnchorFrame> };
     right: { landmarks: Record<string, AnchorFrame>; targets: Record<string, AnchorFrame> };
   };
+  nose?: Record<string, AnchorFrame>;
+  neck?: { neck_chain_curve?: AnchorFrame[] };
 }
 
 export interface ReconstructionJob {
@@ -32,13 +34,35 @@ export interface UploadedScanResponse {
   job: ReconstructionJob;
 }
 
+export type GuidedView = "front" | "left_45" | "right_45";
+export type AttachmentTarget =
+  | "lobe"
+  | "helix"
+  | "nose_pin_left"
+  | "nose_pin_right"
+  | "nose_septum"
+  | "neck_chain_curve";
+
+export interface SavedAvatar {
+  session_id: string;
+  name: string;
+  status: string;
+  created_at: string;
+  head_url: string;
+  texture_url: string;
+  landmarks_url: string;
+  anchors_url: string;
+  quality_report_url: string;
+  appearance_url: string;
+}
+
 export interface JewelryAsset {
   id: string;
   name: string;
   category: string;
   glb_url: string;
   default_scale_mm: number;
-  anchor_target: "lobe" | "helix";
+  anchor_target: AttachmentTarget;
 }
 
 export interface AppearanceProfile {
@@ -98,11 +122,35 @@ export async function getJewelryAssets(): Promise<JewelryAsset[]> {
   return response.json();
 }
 
-export async function uploadScan(file: File, consent: boolean): Promise<UploadedScanResponse> {
+export async function getSavedAvatars(): Promise<SavedAvatar[]> {
+  const response = await fetch(`${API_BASE}/api/v1/avatars`);
+  if (!response.ok) throw await responseError(response);
+  return response.json();
+}
+
+export async function getSavedAvatarAnchors(sessionId: string): Promise<EarAnchorsResponse> {
+  const response = await fetch(`${API_BASE}/storage/runs/${sessionId}/anchors.json`);
+  if (!response.ok) throw await responseError(response);
+  return response.json();
+}
+
+export async function uploadScan(
+  files: File[],
+  consent: boolean,
+  viewNames: GuidedView[] = ["front", "left_45", "right_45"],
+): Promise<UploadedScanResponse> {
   const formData = new FormData();
-  formData.append("file", file);
   formData.append("consent", String(consent));
-  formData.append("name", file.name.replace(/\.[^.]+$/, ""));
+  if (files.length === 1) {
+    formData.append("file", files[0]);
+    formData.append("name", files[0].name.replace(/\.[^.]+$/, ""));
+  } else if (files.length === 3) {
+    files.forEach((file) => formData.append("files", file));
+    viewNames.forEach((viewName) => formData.append("view_names", viewName));
+    formData.append("name", "Guided multi-view capture");
+  } else {
+    throw new Error("Choose one photo/video or exactly three guided-view photos.");
+  }
 
   const response = await fetch(`${API_BASE}/api/v1/sessions/upload`, {
     method: "POST",

@@ -8,6 +8,7 @@ to respect the 6 GB VRAM ceiling.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import shutil
 
@@ -119,18 +120,25 @@ def ingest_media(
 
     evaluations: list[FrameQuality] = []
     accepted_paths: list[Path] = []
+    quality_by_path: dict[Path, FrameQuality] = {}
 
     for p in candidate_images:
         with Image.open(p) as im:
             rgb = im.convert("RGB")
             sharp, luma = compute_sharpness_and_luma(rgb)
             if sharp < min_sharpness:
-                evaluations.append(FrameQuality(str(p), sharp, luma, False, "blurry"))
+                quality = FrameQuality(str(p), sharp, luma, False, "blurry")
+                evaluations.append(quality)
+                quality_by_path[p] = quality
                 continue
             if luma < 15.0 or luma > 245.0:
-                evaluations.append(FrameQuality(str(p), sharp, luma, False, "bad_exposure"))
+                quality = FrameQuality(str(p), sharp, luma, False, "bad_exposure")
+                evaluations.append(quality)
+                quality_by_path[p] = quality
                 continue
-            evaluations.append(FrameQuality(str(p), sharp, luma, True, "ok"))
+            quality = FrameQuality(str(p), sharp, luma, True, "ok")
+            evaluations.append(quality)
+            quality_by_path[p] = quality
             accepted_paths.append(p)
 
     # Evenly subsample down to max_frames
@@ -139,21 +147,85 @@ def ingest_media(
         accepted_paths = [accepted_paths[i] for i in indices]
 
     saved_files: list[str] = []
+    manifest_path = input_path / "view_manifest.json" if input_path.is_dir() else None
+    supplied_manifest = (
+        json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest_path is not None and manifest_path.is_file()
+        else {}
+    )
+    named_views = {
+        entry["file_name"]: entry["view_name"]
+        for entry in supplied_manifest.get("views", [])
+        if isinstance(entry, dict)
+        and isinstance(entry.get("file_name"), str)
+        and isinstance(entry.get("view_name"), str)
+    }
+    if "view_names" in supplied_manifest:
+        named_views.update(
+            {
+                f"{view_name}{suffix}": view_name
+                for view_name in supplied_manifest["view_names"]
+                for suffix in {path.suffix for path in candidate_images}
+                if (input_path / f"{view_name}{suffix}").is_file()
+            }
+        )
+    selected_manifest: list[dict] = []
     for idx, src in enumerate(accepted_paths):
         with Image.open(src) as im:
             resized = resize_max_dim(im.convert("RGB"), max_dim=max_dim)
             dst = selected_dir / f"view_{idx:03d}.png"
             resized.save(dst)
             saved_files.append(str(dst))
+        quality = quality_by_path[src]
+        selected_manifest.append(
+            {
+                "view_name": named_views.get(src.name),
+                "source_name": src.name,
+                "selected_file": str(dst.relative_to(output_dir)),
+                "sharpness_score": round(quality.sharpness_score, 4),
+                "mean_luma": round(quality.mean_luma, 4),
+            }
+        )
 
     # Carry forward cameras.json if calibrated synthetic input was provided
     if input_path.is_dir() and (input_path / "cameras.json").exists():
         shutil.copy2(input_path / "cameras.json", output_dir / "cameras.json")
 
+    capture_mode = supplied_manifest.get("capture_mode")
+    if not capture_mode:
+        capture_mode = (
+            "turntable_video"
+            if input_path.is_file() and input_path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}
+            else "single_view_low_ear_confidence"
+            if len(candidate_images) == 1
+            else "multi_view_upload"
+        )
+    (output_dir / "view_manifest.json").write_text(
+        json.dumps(
+            {
+                "capture_mode": capture_mode,
+                "views": selected_manifest,
+                "frame_quality": [
+                    {
+                        "source_name": Path(item.source_path).name,
+                        "sharpness_score": round(item.sharpness_score, 4),
+                        "mean_luma": round(item.mean_luma, 4),
+                        "accepted": item.accepted,
+                        "reason": item.reason,
+                    }
+                    for item in evaluations
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     return {
         "total_candidates": len(candidate_images),
         "accepted_count": len(saved_files),
         "rejected_count": len(candidate_images) - len(accepted_paths),
         "selected_views_dir": str(selected_dir),
         "selected_files": saved_files,
+        "capture_mode": capture_mode,
+        "view_manifest_path": str(output_dir / "view_manifest.json"),
     }

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import numpy as np
+from scipy.spatial import cKDTree
 import trimesh
 
 from pipeline.templates.flame_adapter import get_active_template
@@ -29,6 +30,76 @@ def orthonormalize_frame(normal: list[float], up_hint: list[float]) -> tuple[lis
     return np.round(n, 5).tolist(), np.round(u, 5).tolist()
 
 
+def _surface_frame(
+    mesh: trimesh.Trimesh,
+    point: np.ndarray,
+    up_hint: np.ndarray | None = None,
+) -> dict:
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    normals = np.asarray(mesh.vertex_normals, dtype=np.float64)
+    distance, index = cKDTree(vertices).query(np.asarray(point, dtype=np.float64))
+    normal = normals[int(index)]
+    if np.linalg.norm(normal) <= 1e-8:
+        raise ValueError("A requested anchor surface vertex has no valid normal.")
+    normal = normal / np.linalg.norm(normal)
+    normal_xyz, up_xyz = orthonormalize_frame(
+        normal.tolist(),
+        (up_hint if up_hint is not None else np.asarray([0.0, 1.0, 0.0])).tolist(),
+    )
+    return {
+        "position_xyz": np.round(vertices[int(index)], 3).tolist(),
+        "normal_xyz": normal_xyz,
+        "up_xyz": up_xyz,
+        "surface_vertex_index": int(index),
+        "distance_to_target_mm": round(float(distance), 3),
+    }
+
+
+def _nose_anchors(mesh: trimesh.Trimesh, session_dir: Path) -> dict:
+    landmarks_path = session_dir / "landmarks.json"
+    if not landmarks_path.is_file():
+        return {}
+    document = json.loads(landmarks_path.read_text(encoding="utf-8"))
+    views = document.get("views", [])
+    if not views or len(views[0].get("points_xyz", [])) < 328:
+        return {}
+    points = np.asarray(views[0]["points_xyz"], dtype=np.float64)
+    return {
+        "nose_pin_left": _surface_frame(mesh, points[98]),
+        "nose_pin_right": _surface_frame(mesh, points[327]),
+        "nose_septum": _surface_frame(mesh, points[2]),
+    }
+
+
+def _neck_chain_anchors(mesh: trimesh.Trimesh) -> list[dict]:
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    bounds = mesh.bounds
+    height = float(bounds[1, 1] - bounds[0, 1])
+    target_y = float(bounds[0, 1] + height * 0.36)
+    band = vertices[np.abs(vertices[:, 1] - target_y) <= max(3.0, height * 0.025)]
+    if len(band) < 24:
+        band = vertices[
+            (vertices[:, 1] >= bounds[0, 1] + height * 0.18)
+            & (vertices[:, 1] <= bounds[0, 1] + height * 0.48)
+        ]
+    center_x = float(np.median(band[:, 0]))
+    center_z = float(np.median(band[:, 2]))
+    radius_x = max(float(np.quantile(np.abs(band[:, 0] - center_x), 0.9)), 1.0)
+    radius_z = max(float(np.quantile(np.abs(band[:, 2] - center_z), 0.9)), 1.0)
+    anchors = []
+    for angle in np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False):
+        target = np.asarray(
+            [
+                center_x + radius_x * np.cos(angle),
+                target_y,
+                center_z + radius_z * np.sin(angle),
+            ],
+            dtype=np.float64,
+        )
+        anchors.append(_surface_frame(mesh, target))
+    return anchors
+
+
 def solve_ear_anchors(
     session_dir: Path,
     manual_overrides: dict | None = None,
@@ -36,6 +107,7 @@ def solve_ear_anchors(
     template = get_active_template()
     reconstructed_path = session_dir / "reconstructed.glb"
     mesh_anchor_solver = getattr(template, "ear_landmarks_for_mesh", None)
+    head_mesh = None
     if reconstructed_path.is_file() and callable(mesh_anchor_solver):
         reconstructed = trimesh.load(reconstructed_path, force="scene")
         head_mesh = reconstructed.geometry.get("head_skin")
@@ -51,6 +123,8 @@ def solve_ear_anchors(
         "template_used": template.template_name,
         "units": "mm",
         "ears": {"left": {}, "right": {}},
+        "nose": {},
+        "neck": {},
     }
     appearance_path = session_dir / "appearance.json"
     appearance = (
@@ -100,6 +174,21 @@ def solve_ear_anchors(
                     round(float(np.clip(u, 0.01, 0.99)), 6),
                     round(float(np.clip(v, 0.01, 0.99)), 6),
                 ]
+
+    if reconstructed_path.is_file() and head_mesh is not None:
+        solved["nose"] = _nose_anchors(head_mesh, session_dir)
+        solved["neck"] = {"neck_chain_curve": _neck_chain_anchors(head_mesh)}
+    for category in ("nose", "neck"):
+        category_overrides = (manual_overrides or {}).get(category, {})
+        for anchor_name, value in category_overrides.items():
+            if anchor_name not in solved[category]:
+                continue
+            if category == "neck" and anchor_name == "neck_chain_curve":
+                if isinstance(value, list) and len(value) == len(solved[category][anchor_name]):
+                    solved[category][anchor_name] = value
+                continue
+            if isinstance(value, dict):
+                solved[category][anchor_name].update(value)
 
     solved["photo_anchors_2d"] = photo_anchors
     out_path = session_dir / "ear_anchors.json"

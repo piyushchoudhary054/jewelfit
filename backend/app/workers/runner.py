@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from pathlib import Path
+from PIL import Image
 from sqlalchemy.orm import Session
 
 from backend.app.config import settings
@@ -81,6 +82,60 @@ def execute_reconstruction_job(db: Session, job_id: str, prefer_colmap: bool = T
 
         pose_info = estimate_coarse_head_pose(run_dir / "selected_views")
         anchors = solve_ear_anchors(run_dir)
+        (run_dir / "anchors.json").write_text(
+            json.dumps(anchors, indent=2),
+            encoding="utf-8",
+        )
+        if not (run_dir / "face_texture.png").is_file():
+            Image.new("RGB", (1024, 1024), (184, 137, 112)).save(
+                run_dir / "face_texture.png",
+                format="PNG",
+            )
+        if not (run_dir / "landmarks.json").is_file():
+            (run_dir / "landmarks.json").write_text(
+                json.dumps(
+                    {
+                        "capture_mode": ingest_metrics["capture_mode"],
+                        "views": [],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+        reconstruction_metrics = rec_res.metrics or {}
+        capture_mode = reconstruction_metrics.get(
+            "capture_mode",
+            ingest_metrics["capture_mode"],
+        )
+        quality_report = {
+            "capture_mode": capture_mode,
+            "mean_reprojection_error_px": rec_res.mean_reprojection_error_px,
+            "landmark_fit_rmse_mm": reconstruction_metrics.get(
+                "landmark_fit_rmse_mm"
+            ),
+            "landmark_count": reconstruction_metrics.get("landmark_count", 0),
+            "view_count": reconstruction_metrics.get(
+                "view_count",
+                ingest_metrics["accepted_count"],
+            ),
+            "scale_confidence": reconstruction_metrics.get("scale_confidence", 0.0),
+            "region_visibility_confidence": {
+                "face": 1.0 if reconstruction_metrics.get("landmark_count", 0) else 0.0,
+                "left_ear": reconstruction_metrics.get(
+                    "ear_visibility_confidence", 0.0
+                ),
+                "right_ear": reconstruction_metrics.get(
+                    "ear_visibility_confidence", 0.0
+                ),
+            },
+            "ingestion": ingest_metrics,
+            "template_used": anchors["template_used"],
+        }
+        (run_dir / "quality_report.json").write_text(
+            json.dumps(quality_report, indent=2),
+            encoding="utf-8",
+        )
 
         session.mesh_glb_path = rec_res.mesh_glb_path
         session.anchors_json_path = str(run_dir / "ear_anchors.json")
@@ -97,6 +152,7 @@ def execute_reconstruction_job(db: Session, job_id: str, prefer_colmap: bool = T
                 "mean_reprojection_error_px": rec_res.mean_reprojection_error_px,
                 "runtime_sec": rec_res.runtime_sec,
                 "peak_vram_mb": rec_res.peak_vram_mb,
+                **reconstruction_metrics,
             },
             "pose": pose_info,
             "template_used": anchors["template_used"],

@@ -35,17 +35,7 @@ _MODEL_ARRAYS = (
     "variant",
 )
 _IDENTITY_COMPONENTS_TO_FIT = 40
-_IDENTITY_REGULARIZATION = 0.05
-_MEDIAPIPE_68 = np.asarray(
-    [
-        234, 93, 132, 58, 172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379,
-        365, 397, 70, 63, 105, 66, 107, 336, 296, 334, 293, 300, 168, 6, 197,
-        195, 5, 4, 1, 275, 440, 33, 160, 158, 133, 153, 144, 362, 385, 387, 263,
-        373, 380, 61, 39, 37, 0, 267, 269, 291, 405, 314, 17, 84, 181, 78, 82,
-        13, 312, 308, 317, 14, 87,
-    ],
-    dtype=np.int64,
-)
+_IDENTITY_REGULARIZATION = 0.04
 _FACE_SHAPE_NAMES = {"oval", "round", "square", "heart", "oblong"}
 _JAW_LANDMARKS = {172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397}
 _FOREHEAD_LANDMARKS = {10, 338, 297, 332, 284, 251, 389, 356, 127, 162, 21, 54, 103, 67, 109}
@@ -226,6 +216,8 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
             NDArray[np.float64],
             bool,
         ] | None = None
+        self._last_view_transforms: list[dict] = []
+        self._last_fit_metrics: dict[str, float | int] = {}
 
     @classmethod
     def is_installed(cls, model_path: Path = DEFAULT_MODEL_PATH) -> bool:
@@ -234,6 +226,20 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
     @property
     def template_name(self) -> str:
         return "google_gnm_head_v3"
+
+    @property
+    def last_fit_metrics(self) -> dict[str, float | int]:
+        return self._last_fit_metrics.copy()
+
+    @property
+    def last_view_transforms(self) -> list[dict]:
+        return [
+            {
+                key: value.copy() if isinstance(value, np.ndarray) else value
+                for key, value in transform.items()
+            }
+            for transform in self._last_view_transforms
+        ]
 
     def _group(self, name: str) -> NDArray[np.float64]:
         names = [str(value) for value in self._model["vertex_group_names"]]
@@ -303,7 +309,7 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
         NDArray[np.int64],
         NDArray[np.float64],
     ]:
-        targets = points[_MEDIAPIPE_68]
+        targets = points
         current_vertices = vertices
         face_vertices = current_vertices[face_vertex_indices]
 
@@ -336,6 +342,182 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
             face_vertices = current_vertices[face_vertex_indices]
         return scale, rotation, translation, closest, targets
 
+    def _fit_to_face_views(
+        self,
+        point_views: list[NDArray[np.float64]],
+        initial_identity: NDArray[np.float64],
+        face_type: str | None = None,
+        face_ratios: dict | None = None,
+    ) -> tuple[list[dict], NDArray[np.float64], float]:
+        if not point_views:
+            raise ValueError("GNM face fitting requires at least one landmark view.")
+        base = self._base_vertices()
+        basis = self._identity_basis()
+        face_mask = (self._group("skin_exterior") > 0.5) & (self._group("ears") < 0.5)
+        face_vertex_indices = np.flatnonzero(face_mask)
+        if len(face_vertex_indices) == 0:
+            raise ValueError("GNM model has no skin vertices available for face fitting.")
+        if basis.shape[0] < _IDENTITY_COMPONENTS_TO_FIT:
+            raise ValueError(
+                f"GNM requires at least {_IDENTITY_COMPONENTS_TO_FIT} identity components."
+            )
+        if any(points.shape != (478, 3) or not np.isfinite(points).all() for points in point_views):
+            raise ValueError("GNM multi-view fitting requires 478 finite 3D landmarks per view.")
+
+        landmark_weights = np.ones(478, dtype=np.float64)
+        feature_weights = {
+            "eyes": ({33, 263, 160, 158, 133, 153, 144, 362, 385, 387, 373, 380}, 1.25),
+            "nose": ({168, 6, 197, 195, 5, 4, 1, 275, 440}, 1.5),
+            "brows": (_FOREHEAD_LANDMARKS, 1.15),
+            "lips": ({61, 0, 267, 269, 291, 405, 314, 17, 84, 181, 78, 82, 13, 312, 308, 317, 14, 87}, 1.2),
+        }
+        for indices, weight in feature_weights.values():
+            landmark_weights[np.isin(np.arange(478), list(indices))] = weight
+        jaw_cheek_mask = np.isin(np.arange(478), list(_JAW_LANDMARKS | _CHEEK_LANDMARKS))
+        landmark_weights[jaw_cheek_mask] = np.maximum(
+            landmark_weights[jaw_cheek_mask],
+            1.3,
+        )
+        focus_landmarks = {
+            "heart": _JAW_LANDMARKS,
+            "square": _JAW_LANDMARKS | _CHEEK_LANDMARKS,
+            "round": _CHEEK_LANDMARKS,
+            "oblong": _FOREHEAD_LANDMARKS | _JAW_LANDMARKS,
+        }.get(face_type, set())
+        focus_mask = np.isin(np.arange(478), list(focus_landmarks))
+        landmark_weights[focus_mask] = np.maximum(
+            landmark_weights[focus_mask],
+            1.4,
+        )
+        if face_ratios:
+            jaw_ratio = float(face_ratios.get("jaw_to_cheek", 1.0))
+            forehead_ratio = float(face_ratios.get("forehead_to_cheek", 1.0))
+            if not np.isfinite([jaw_ratio, forehead_ratio]).all():
+                raise ValueError("GNM face ratios must be finite numbers.")
+            jaw_weight = 1.0 + np.clip(1.0 - jaw_ratio, 0.0, 0.5)
+            forehead_weight = 1.0 + np.clip(forehead_ratio - 0.75, 0.0, 0.5)
+            jaw_mask = np.isin(np.arange(478), list(_JAW_LANDMARKS))
+            forehead_mask = np.isin(np.arange(478), list(_FOREHEAD_LANDMARKS))
+            landmark_weights[jaw_mask] = np.maximum(landmark_weights[jaw_mask], jaw_weight)
+            landmark_weights[forehead_mask] = np.maximum(
+                landmark_weights[forehead_mask],
+                forehead_weight,
+            )
+
+        coefficients = initial_identity.copy()
+        vertices = base + np.einsum("i,ivc->vc", coefficients, basis, optimize=True)
+        transforms = []
+        for points in point_views:
+            scale, rotation, translation, matched, _ = self._face_alignment(
+                points, vertices, face_vertex_indices
+            )
+            transforms.append(
+                {
+                    "scale": scale,
+                    "rotation": rotation,
+                    "translation": translation,
+                    "matched": matched,
+                }
+            )
+        component_count = _IDENTITY_COMPONENTS_TO_FIT
+        transform_parameters = []
+        for transform in transforms:
+            transform_parameters.extend(
+                (
+                    Rotation.from_matrix(transform["rotation"].T).as_rotvec(),
+                    transform["translation"],
+                    np.asarray([np.log(transform["scale"])], dtype=np.float64),
+                )
+            )
+        initial_parameters = np.concatenate((coefficients[:component_count], *transform_parameters))
+        component_basis = basis[:component_count]
+        regularizer = np.sqrt(_IDENTITY_REGULARIZATION)
+        transform_start = component_count
+
+        def residual(
+            parameters: NDArray[np.float64],
+        ) -> NDArray[np.float64]:
+            beta = parameters[:component_count]
+            weighted_views = []
+            offset = transform_start
+            for points, transform in zip(point_views, transforms, strict=True):
+                matched_indices = transform["matched"]
+                row_rotation = Rotation.from_rotvec(parameters[offset : offset + 3]).as_matrix().T
+                translation_params = parameters[offset + 3 : offset + 6]
+                scale_param = float(np.exp(parameters[offset + 6]))
+                matched_shape = base[matched_indices] + np.einsum(
+                    "i,ivc->vc",
+                    beta,
+                    component_basis[:, matched_indices, :],
+                    optimize=True,
+                )
+                predicted = scale_param * matched_shape @ row_rotation + translation_params
+                weighted_views.append(
+                    ((predicted - points) * np.sqrt(landmark_weights)[:, None]).ravel()
+                )
+                offset += 7
+            return np.concatenate((*weighted_views, regularizer * beta))
+
+        lower = np.full(len(initial_parameters), -np.inf, dtype=np.float64)
+        upper = np.full(len(initial_parameters), np.inf, dtype=np.float64)
+        lower[:component_count] = -3.0
+        upper[:component_count] = 3.0
+        for index in range(len(transforms)):
+            scale_index = component_count + index * 7 + 6
+            lower[scale_index] = initial_parameters[scale_index] - 1.2
+            upper[scale_index] = initial_parameters[scale_index] + 1.2
+        for _ in range(2):
+            fitted = least_squares(
+                residual,
+                initial_parameters,
+                bounds=(lower, upper),
+                method="trf",
+                x_scale="jac",
+                max_nfev=100,
+                ftol=1e-4,
+                xtol=1e-4,
+                gtol=1e-4,
+            )
+            if not np.isfinite(fitted.x).all():
+                raise ValueError("GNM multi-view optimization returned non-finite parameters.")
+            initial_parameters = fitted.x
+            coefficients[:component_count] = fitted.x[:component_count]
+            vertices = base + np.einsum(
+                "i,ivc->vc",
+                coefficients,
+                basis,
+                optimize=True,
+            )
+            offset = component_count
+            squared_errors = []
+            for points, transform in zip(point_views, transforms, strict=True):
+                rotation = Rotation.from_rotvec(fitted.x[offset : offset + 3]).as_matrix().T
+                translation = fitted.x[offset + 3 : offset + 6]
+                scale = float(np.exp(fitted.x[offset + 6]))
+                targets_model = _inverse_transform(points, scale, rotation, translation)
+                nearest = cKDTree(vertices[face_vertex_indices]).query(targets_model)[1]
+                matched = face_vertex_indices[nearest]
+                predicted = scale * vertices[matched] @ rotation + translation
+                squared_errors.append(np.sum((predicted - points) ** 2, axis=1))
+                transform.update(
+                    scale=scale,
+                    rotation=rotation,
+                    translation=translation,
+                    matched=matched,
+                )
+                offset += 7
+
+        rmse = float(np.sqrt(np.mean(np.concatenate(squared_errors))))
+        fitted_transforms = [
+            {
+                "scale": float(transform["scale"]),
+                "rotation": np.asarray(transform["rotation"], dtype=np.float64),
+                "translation": np.asarray(transform["translation"], dtype=np.float64),
+            }
+            for transform in transforms
+        ]
+        return fitted_transforms, coefficients, rmse
+
     def _fit_to_face(
         self,
         points: NDArray[np.float64],
@@ -349,129 +531,18 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
         NDArray[np.float64],
         NDArray[np.float64],
     ]:
-        base = self._base_vertices()
-        basis = self._identity_basis()
-        face_mask = (self._group("skin_exterior") > 0.5) & (self._group("ears") < 0.5)
-        face_vertex_indices = np.flatnonzero(face_mask)
-        if len(face_vertex_indices) == 0:
-            raise ValueError("GNM model has no skin vertices available for face fitting.")
-
-        if basis.shape[0] < _IDENTITY_COMPONENTS_TO_FIT:
-            raise ValueError(
-                f"GNM requires at least {_IDENTITY_COMPONENTS_TO_FIT} identity components."
-            )
-
-        targets = points[_MEDIAPIPE_68]
-        landmark_weights = np.ones(len(_MEDIAPIPE_68), dtype=np.float64)
-        feature_weights = {
-            "eyes": ({33, 263, 160, 158, 133, 153, 144, 362, 385, 387, 373, 380}, 1.25),
-            "nose": ({168, 6, 197, 195, 5, 4, 1, 275, 440}, 1.5),
-            "brows": (_FOREHEAD_LANDMARKS, 1.15),
-            "lips": ({61, 0, 267, 269, 291, 405, 314, 17, 84, 181, 78, 82, 13, 312, 308, 317, 14, 87}, 1.2),
-        }
-        for indices, weight in feature_weights.values():
-            landmark_weights[np.isin(_MEDIAPIPE_68, list(indices))] = weight
-        landmark_weights[np.isin(_MEDIAPIPE_68, list(_JAW_LANDMARKS | _CHEEK_LANDMARKS))] = np.maximum(
-            landmark_weights[np.isin(_MEDIAPIPE_68, list(_JAW_LANDMARKS | _CHEEK_LANDMARKS))],
-            1.3,
+        transforms, coefficients, _ = self._fit_to_face_views(
+            [points], initial_identity, face_type, face_ratios
         )
-        focus_landmarks = {
-            "heart": _JAW_LANDMARKS,
-            "square": _JAW_LANDMARKS | _CHEEK_LANDMARKS,
-            "round": _CHEEK_LANDMARKS,
-            "oblong": _FOREHEAD_LANDMARKS | _JAW_LANDMARKS,
-        }.get(face_type, set())
-        landmark_weights[np.isin(_MEDIAPIPE_68, list(focus_landmarks))] = np.maximum(
-            landmark_weights[np.isin(_MEDIAPIPE_68, list(focus_landmarks))],
-            1.4,
+        vertices = self._generate_vertices(coefficients)
+        transform = transforms[0]
+        return (
+            vertices,
+            transform["scale"],
+            transform["rotation"],
+            transform["translation"],
+            coefficients,
         )
-        if face_ratios:
-            jaw_ratio = float(face_ratios.get("jaw_to_cheek", 1.0))
-            forehead_ratio = float(face_ratios.get("forehead_to_cheek", 1.0))
-            if not np.isfinite([jaw_ratio, forehead_ratio]).all():
-                raise ValueError("GNM face ratios must be finite numbers.")
-            jaw_weight = 1.0 + np.clip(1.0 - jaw_ratio, 0.0, 0.5)
-            forehead_weight = 1.0 + np.clip(forehead_ratio - 0.75, 0.0, 0.5)
-            jaw_mask = np.isin(_MEDIAPIPE_68, list(_JAW_LANDMARKS))
-            forehead_mask = np.isin(_MEDIAPIPE_68, list(_FOREHEAD_LANDMARKS))
-            landmark_weights[jaw_mask] = np.maximum(landmark_weights[jaw_mask], jaw_weight)
-            landmark_weights[forehead_mask] = np.maximum(
-                landmark_weights[forehead_mask],
-                forehead_weight,
-            )
-
-        coefficients = initial_identity.copy()
-        vertices = base + np.einsum("i,ivc->vc", coefficients, basis, optimize=True)
-        scale, rotation, translation, matched, _ = self._face_alignment(
-            points, vertices, face_vertex_indices
-        )
-        component_count = _IDENTITY_COMPONENTS_TO_FIT
-        initial_parameters = np.concatenate(
-            (
-                coefficients[:component_count],
-                Rotation.from_matrix(rotation.T).as_rotvec(),
-                translation,
-                np.asarray([np.log(scale)], dtype=np.float64),
-            )
-        )
-        component_basis = basis[:component_count]
-        regularizer = np.sqrt(_IDENTITY_REGULARIZATION)
-
-        def residual(
-            parameters: NDArray[np.float64],
-            matched_indices: NDArray[np.int64],
-        ) -> NDArray[np.float64]:
-            beta = parameters[:component_count]
-            row_rotation = Rotation.from_rotvec(parameters[component_count : component_count + 3]).as_matrix().T
-            translation_params = parameters[component_count + 3 : component_count + 6]
-            scale_param = float(np.exp(parameters[-1]))
-            matched_shape = base[matched_indices] + np.einsum(
-                "i,ivc->vc",
-                beta,
-                component_basis[:, matched_indices, :],
-                optimize=True,
-            )
-            predicted = scale_param * matched_shape @ row_rotation + translation_params
-            weighted = (predicted - targets) * np.sqrt(landmark_weights)[:, None]
-            return np.concatenate((weighted.ravel(), regularizer * beta))
-
-        lower = np.full(len(initial_parameters), -np.inf, dtype=np.float64)
-        upper = np.full(len(initial_parameters), np.inf, dtype=np.float64)
-        lower[:component_count] = -3.0
-        upper[:component_count] = 3.0
-        lower[-1] = initial_parameters[-1] - 1.2
-        upper[-1] = initial_parameters[-1] + 1.2
-        for _ in range(2):
-            fitted = least_squares(
-                residual,
-                initial_parameters,
-                args=(matched,),
-                bounds=(lower, upper),
-                method="trf",
-                x_scale="jac",
-                max_nfev=100,
-                ftol=1e-4,
-                xtol=1e-4,
-                gtol=1e-4,
-            )
-            initial_parameters = fitted.x
-            coefficients[:component_count] = fitted.x[:component_count]
-            vertices = base + np.einsum(
-                "i,ivc->vc",
-                coefficients,
-                basis,
-                optimize=True,
-            )
-            rotation = Rotation.from_rotvec(
-                fitted.x[component_count : component_count + 3]
-            ).as_matrix().T
-            translation = fitted.x[component_count + 3 : component_count + 6]
-            scale = float(np.exp(fitted.x[-1]))
-            targets_model = _inverse_transform(targets, scale, rotation, translation)
-            nearest = cKDTree(vertices[face_vertex_indices]).query(targets_model)[1]
-            matched = face_vertex_indices[nearest]
-
-        return vertices, scale, rotation, translation, coefficients
 
     def _canonical_transform(
         self,
@@ -501,21 +572,31 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
         if identity.shape != (len(self._model["identity_names"]),):
             raise ValueError("gnm_identity must contain 253 coefficients.")
 
+        face_landmark_views = shape_params.get("face_landmarks_views_xyz")
         face_landmarks = shape_params.get("face_landmarks_xyz")
-        if face_landmarks is not None:
+        if face_landmark_views is not None or face_landmarks is not None:
             face_type = shape_params.get("face_type")
             if face_type is not None and face_type not in _FACE_SHAPE_NAMES:
                 raise ValueError(f"Unsupported face_type: {face_type!r}.")
-            points = np.asarray(face_landmarks, dtype=np.float64)
-            if points.shape != (478, 3) or not np.isfinite(points).all():
-                raise ValueError("GNM face fitting requires 478 finite 3D landmarks.")
-            _, scale, rotation, translation, fitted_identity = self._fit_to_face(
-                points,
+            point_views = (
+                [np.asarray(points, dtype=np.float64) for points in face_landmark_views]
+                if face_landmark_views is not None
+                else [np.asarray(face_landmarks, dtype=np.float64)]
+            )
+            view_transforms, fitted_identity, fit_rmse = self._fit_to_face_views(
+                point_views,
                 identity,
                 face_type=face_type,
                 face_ratios=shape_params.get("face_ratios"),
             )
             vertices = self._generate_vertices(fitted_identity)
+            front_view_index = int(shape_params.get("front_view_index", 0))
+            if not 0 <= front_view_index < len(view_transforms):
+                raise ValueError("front_view_index is outside the supplied landmark views.")
+            front_transform = view_transforms[front_view_index]
+            scale = front_transform["scale"]
+            rotation = front_transform["rotation"]
+            translation = front_transform["translation"]
             vertices = scale * vertices @ rotation + translation
             self._last_transform = (
                 fitted_identity.copy(),
@@ -524,6 +605,13 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
                 translation.copy(),
                 True,
             )
+            self._last_view_transforms = view_transforms
+            self._last_fit_metrics = {
+                "landmark_fit_rmse_mm": fit_rmse,
+                "landmark_count": len(point_views) * 478,
+                "view_count": len(point_views),
+                "identity_components": _IDENTITY_COMPONENTS_TO_FIT,
+            }
         else:
             vertices = self._generate_vertices(identity)
             scale, translation = self._canonical_transform(vertices)
@@ -535,6 +623,13 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
                 translation.copy(),
                 False,
             )
+            self._last_view_transforms = []
+            self._last_fit_metrics = {
+                "landmark_fit_rmse_mm": 0.0,
+                "landmark_count": 0,
+                "view_count": 0,
+                "identity_components": 0,
+            }
 
         mesh = trimesh.Trimesh(
             vertices=vertices,

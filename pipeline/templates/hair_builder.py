@@ -7,15 +7,15 @@ from numpy.typing import NDArray
 import trimesh
 
 
-_STUDIO_CLAY = [166, 171, 179]
-
-
-def _hair_material() -> trimesh.visual.material.PBRMaterial:
+def _hair_material(hair_rgb: list[int] | tuple[int, int, int] | None) -> trimesh.visual.material.PBRMaterial:
+    color = [int(value) for value in (hair_rgb or [48, 34, 30])]
+    if len(color) != 3 or any(value < 0 or value > 255 for value in color):
+        raise ValueError("hair_rgb must contain three RGB channels in [0, 255].")
     return trimesh.visual.material.PBRMaterial(
-        name="sculpted_hair",
-        baseColorFactor=_STUDIO_CLAY + [255],
-        metallicFactor=0.06,
-        roughnessFactor=0.52,
+        name="sampled_hair",
+        baseColorFactor=color + [255],
+        metallicFactor=0.0,
+        roughnessFactor=0.65,
     )
 
 
@@ -23,6 +23,7 @@ def build_hair_mesh(
     head_mesh: trimesh.Trimesh,
     hair_length: str,
     brow_top_y: float | None = None,
+    hair_rgb: list[int] | tuple[int, int, int] | None = None,
 ) -> trimesh.Trimesh:
     if hair_length not in {"short", "long"}:
         raise ValueError("hair_length must be 'short' or 'long'.")
@@ -94,7 +95,7 @@ def build_hair_mesh(
         process=False,
     )
     hair.fix_normals()
-    hair.visual = trimesh.visual.TextureVisuals(material=_hair_material())
+    hair.visual = trimesh.visual.TextureVisuals(material=_hair_material(hair_rgb))
     return hair
 
 
@@ -112,7 +113,12 @@ def replace_scene_hairstyle(
         scene.delete_geometry("hair_mesh")
     applied = appearance.get("hair_length", "short") if selection == "auto" else selection
     scene.add_geometry(
-        build_hair_mesh(head_mesh, applied),
+        build_hair_mesh(
+            head_mesh,
+            applied,
+            brow_top_y=appearance.get("brow_top_y"),
+            hair_rgb=appearance.get("hair_color_rgb"),
+        ),
         node_name="hair_mesh",
         geom_name="hair_mesh",
     )

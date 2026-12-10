@@ -186,13 +186,17 @@ def test_neural_fallback_uses_detected_face_landmarks(tmp_path, monkeypatch):
     loaded = trimesh.load(result.mesh_glb_path, force="scene")
     assert {"head_skin", "eyeballs", "irises", "pupils", "hair_mesh"} <= set(loaded.geometry)
     assert "mediapipe_face" not in loaded.geometry
-    assert loaded.geometry["head_skin"].visual.material.baseColorTexture is None
-    for geometry_name in {"head_skin", "eyeballs", "irises", "pupils", "hair_mesh"}:
-        material = loaded.geometry[geometry_name].visual.material
-        assert list(material.baseColorFactor[:3]) == [166, 171, 179]
-        assert material.roughnessFactor == 0.52
-        assert material.metallicFactor == 0.06
-    assert not (tmp_path / "face_texture.png").exists()
+    assert loaded.geometry["head_skin"].visual.material.baseColorTexture is not None
+    with Image.open(tmp_path / "face_texture.png") as face_texture:
+        assert face_texture.size == (1024, 1024)
+        assert np.asarray(face_texture).std() > 0
+    hair_material = loaded.geometry["hair_mesh"].visual.material
+    assert hair_material.roughnessFactor == 0.65
+    assert hair_material.metallicFactor == 0.0
+    assert not np.array_equal(
+        loaded.geometry["eyeballs"].visual.material.baseColorFactor[:3],
+        [166, 171, 179],
+    )
     appearance = json.loads((tmp_path / "appearance.json").read_text(encoding="utf-8"))
     assert appearance["reference_image_name"] == image_path.name
     assert len(appearance["photo_projection"]) == 4
@@ -202,6 +206,8 @@ def test_neural_fallback_uses_detected_face_landmarks(tmp_path, monkeypatch):
     assert appearance["photo_anchors_2d"]["left"]["lobe"][1] > appearance["photo_anchors_2d"]["left"]["helix"][1]
     solved_anchors = solve_ear_anchors(tmp_path)
     assert solved_anchors["photo_anchors_2d"] == appearance["photo_anchors_2d"]
+    assert {"nose_pin_left", "nose_pin_right", "nose_septum"} <= set(solved_anchors["nose"])
+    assert len(solved_anchors["neck"]["neck_chain_curve"]) == 24
     manual_position = [-75.0, -40.0, 0.0]
     manually_solved = solve_ear_anchors(
         tmp_path,
@@ -216,7 +222,7 @@ def test_neural_fallback_uses_detected_face_landmarks(tmp_path, monkeypatch):
     exported = Path(result.mesh_glb_path).read_bytes()
     json_length, _ = struct.unpack_from("<II", exported, 12)
     gltf = json.loads(exported[20 : 20 + json_length].decode("utf-8").rstrip(" \0"))
-    assert not gltf.get("images")
+    assert gltf.get("images")
 
 
 def test_neural_fallback_rejects_uploads_without_a_face(tmp_path, monkeypatch):

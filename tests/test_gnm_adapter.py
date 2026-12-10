@@ -112,6 +112,41 @@ def test_gnm_head_fits_mediapipe_landmarks_as_one_skin_surface():
 
 
 @pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
+def test_gnm_fits_shared_identity_across_three_independently_posed_views():
+    from scipy.spatial.transform import Rotation
+
+    template = GnmTemplateAdapter()
+    angles = np.linspace(0.0, 2.0 * np.pi, 478, endpoint=False)
+    front = np.column_stack(
+        (
+            39.0 * np.cos(angles),
+            21.0 + 54.0 * np.sin(angles),
+            10.0 * np.maximum(np.cos(angles), 0.0),
+        )
+    )
+    front[33] = [-31.5, 23.0, 0.0]
+    front[263] = [31.5, 23.0, 0.0]
+    left = front @ Rotation.from_euler("y", -35, degrees=True).as_matrix().T
+    right = front @ Rotation.from_euler("y", 35, degrees=True).as_matrix().T
+    left += np.asarray([8.0, -2.0, 4.0])
+    right += np.asarray([-6.0, 3.0, 2.0])
+
+    mesh = template.generate_mesh(
+        {
+            "face_landmarks_views_xyz": [front, left, right],
+            "front_view_index": 0,
+        }
+    )
+
+    assert len(mesh.vertices) > 5000
+    assert len(template.last_view_transforms) == 3
+    assert template.last_fit_metrics["view_count"] == 3
+    assert template.last_fit_metrics["identity_components"] == 40
+    assert template.last_fit_metrics["landmark_count"] == 3 * 478
+    assert np.any(np.abs(template._last_transform[0][:40]) > 1e-4)
+
+
+@pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
 def test_gnm_ear_anchors_are_snapped_to_the_reconstructed_surface():
     template = GnmTemplateAdapter()
     mesh = template.generate_mesh()
@@ -155,13 +190,13 @@ def test_gnm_builds_short_and_ear_clear_long_hair():
     head = template.generate_mesh()
 
     short = build_hair_mesh(head, "short")
-    long = build_hair_mesh(head, "long")
+    long = build_hair_mesh(head, "long", hair_rgb=[28, 24, 22])
 
     assert len(short.faces) > 100
     assert len(long.faces) > len(short.faces)
-    assert list(long.visual.material.baseColorFactor[:3]) == [166, 171, 179]
-    assert long.visual.material.roughnessFactor == 0.52
-    assert long.visual.material.metallicFactor == 0.06
+    assert list(long.visual.material.baseColorFactor[:3]) == [28, 24, 22]
+    assert long.visual.material.roughnessFactor == 0.65
+    assert long.visual.material.metallicFactor == 0.0
     hair_surface_distances = cKDTree(head.vertices).query(long.vertices)[0]
     assert hair_surface_distances.min() < 0.2
     assert 2.0 < hair_surface_distances.max() < 3.2

@@ -12,6 +12,7 @@ from backend.app.config import settings
 from backend.app.database import get_db
 from backend.app.models import JewelryAsset
 from backend.app.schemas import AssetOut
+from pipeline.jewelry_assets import generate_procedural_jewelry_asset
 
 router = APIRouter(prefix="/api/v1/assets", tags=["assets"])
 BUNDLED_ASSETS_DIR = Path(__file__).resolve().parents[3] / "storage" / "assets"
@@ -21,6 +22,10 @@ DEFAULT_ASSETS = (
     ("Solitaire Halo Stud", "stud", "solitaire_halo_stud.glb", 10.0, "lobe", "Solitaire Diamond Stud"),
     ("Classic Huggie Hoop", "hoop", "classic_huggie_hoop.glb", 16.0, "lobe", "Classic Hoop Earring"),
     ("Sculpted Helix Cuff", "ear_cuff", "sculpted_helix_cuff.glb", 15.0, "helix", "Sculpted Helix Ear Cuff"),
+    ("Diamond Nose Pin", "nose_pin", "diamond_nose_pin.glb", 4.0, "nose_pin_left", None),
+    ("Gold Nath Ring", "nose_ring", "gold_nath_ring.glb", 12.0, "nose_septum", None),
+    ("Gold Cuban Chain", "necklace", "gold_cuban_chain.glb", 96.0, "neck_chain_curve", None),
+    ("Pendant Necklace", "necklace", "pendant_necklace.glb", 96.0, "neck_chain_curve", None),
 )
 
 
@@ -32,9 +37,17 @@ def ensure_default_assets(db: Session) -> None:
         asset_path = assets_dir / filename
         if not asset_path.is_file():
             bundled_path = BUNDLED_ASSETS_DIR / filename
-            if not bundled_path.is_file():
+            if bundled_path.is_file():
+                copyfile(bundled_path, asset_path)
+            elif filename in {
+                "diamond_nose_pin.glb",
+                "gold_nath_ring.glb",
+                "gold_cuban_chain.glb",
+                "pendant_necklace.glb",
+            }:
+                generate_procedural_jewelry_asset(filename, asset_path)
+            else:
                 raise FileNotFoundError(f"Required jewelry model is missing: {bundled_path}")
-            copyfile(bundled_path, asset_path)
         asset = db.scalar(select(JewelryAsset).where(JewelryAsset.name == name))
         if asset is None and legacy_name:
             asset = db.scalar(

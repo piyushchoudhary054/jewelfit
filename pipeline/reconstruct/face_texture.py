@@ -149,6 +149,86 @@ def _full_head_texture(
     return Image.fromarray(texture, mode="RGB")
 
 
+def _blend_multiview_samples(
+    texture: Image.Image,
+    vertices: NDArray[np.float64],
+    normals: NDArray[np.float64],
+    front_uvs: NDArray[np.float64],
+    observations: list[FaceLandmarkObservation],
+    transforms: list[dict],
+) -> Image.Image:
+    if len(observations) < 2 or len(transforms) != len(observations):
+        return texture
+
+    vertices_array = np.asarray(vertices, dtype=np.float64)
+    normal_array = np.asarray(normals, dtype=np.float64)
+    front = transforms[0]
+    canonical = (
+        (vertices_array - front["translation"])
+        @ front["rotation"].T
+        / float(front["scale"])
+    )
+    canonical_normals = normal_array @ front["rotation"].T
+    weighted_colors = np.zeros((len(vertices_array), 3), dtype=np.float64)
+    total_weights = np.zeros(len(vertices_array), dtype=np.float64)
+
+    for observation, transform in zip(observations, transforms, strict=True):
+        points = np.asarray(observation.points_xyz, dtype=np.float64)
+        photo_uvs = np.asarray(observation.normalized_xyz[:, :2], dtype=np.float64)
+        design = np.column_stack((points, np.ones(len(points), dtype=np.float64)))
+        projection, _, rank, _ = np.linalg.lstsq(design, photo_uvs, rcond=None)
+        if rank < 4:
+            continue
+        view_points = (
+            float(transform["scale"]) * canonical @ transform["rotation"]
+            + transform["translation"]
+        )
+        view_normals = canonical_normals @ transform["rotation"]
+        view_normals /= np.maximum(
+            np.linalg.norm(view_normals, axis=1, keepdims=True),
+            1e-8,
+        )
+        uv = np.column_stack((view_points, np.ones(len(view_points)))) @ projection
+        valid = (
+            (view_normals[:, 2] > 0.0)
+            & (uv[:, 0] >= 0.0)
+            & (uv[:, 0] <= 1.0)
+            & (uv[:, 1] >= 0.0)
+            & (uv[:, 1] <= 1.0)
+        )
+        if not np.any(valid):
+            continue
+
+        with Image.open(observation.image_path) as source:
+            pixels = np.asarray(source.convert("RGB"), dtype=np.float64)
+        height, width = pixels.shape[:2]
+        x = np.clip(np.rint(uv[:, 0] * (width - 1)).astype(int), 0, width - 1)
+        y = np.clip(np.rint(uv[:, 1] * (height - 1)).astype(int), 0, height - 1)
+        weights = np.maximum(view_normals[:, 2], 0.0) ** 2
+        weighted_colors[valid] += pixels[y[valid], x[valid]] * weights[valid, None]
+        total_weights[valid] += weights[valid]
+
+    sampled = total_weights > 1e-6
+    if not np.any(sampled):
+        return texture
+    colors = np.rint(
+        weighted_colors[sampled] / total_weights[sampled, None]
+    ).clip(0, 255).astype(np.uint8)
+    uv = np.asarray(front_uvs, dtype=np.float64)[sampled]
+    width, height = texture.size
+    x = np.clip(np.rint(uv[:, 0] * (width - 1)).astype(int), 0, width - 1)
+    y = np.clip(np.rint(uv[:, 1] * (height - 1)).astype(int), 0, height - 1)
+    pixels = np.asarray(texture, dtype=np.uint8).copy()
+    for px, py, color in zip(x, y, colors, strict=True):
+        if abs(int(px)) <= 2 and abs(int(py)) <= 2:
+            continue
+        pixels[py, px] = np.rint(
+            pixels[py, px].astype(np.float64) * 0.35
+            + color.astype(np.float64) * 0.65
+        ).clip(0, 255).astype(np.uint8)
+    return Image.fromarray(pixels, mode="RGB")
+
+
 def _eyeballs_mesh(observation: FaceLandmarkObservation) -> trimesh.Trimesh:
     points = np.asarray(observation.points_xyz, dtype=np.float64)
     components: list[trimesh.Trimesh] = []
@@ -210,6 +290,8 @@ def apply_face_texture(
     skin_rgb: list[int] | tuple[int, int, int] | None = None,
     include_eyeballs: bool = True,
     texture_path: Path | None = None,
+    observations: list[FaceLandmarkObservation] | None = None,
+    view_transforms: list[dict] | None = None,
 ) -> trimesh.Scene:
     with Image.open(observation.image_path) as source:
         image = source.convert("RGB")
@@ -231,6 +313,15 @@ def apply_face_texture(
     trimesh_uvs = np.column_stack((image_uvs[:, 0], 1.0 - image_uvs[:, 1]))
     trimesh_uvs = np.clip(trimesh_uvs, 1e-5, 1.0 - 1e-5)
     texture = _full_head_texture(image, landmarks, skin)
+    if observations and view_transforms:
+        texture = _blend_multiview_samples(
+            texture,
+            np.asarray(head_mesh.vertices),
+            np.asarray(head_mesh.vertex_normals),
+            image_uvs,
+            observations,
+            view_transforms,
+        )
     if texture_path is not None:
         texture_path.parent.mkdir(parents=True, exist_ok=True)
         texture.save(texture_path, format="PNG")

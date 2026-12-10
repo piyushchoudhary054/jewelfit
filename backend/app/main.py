@@ -7,7 +7,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from backend.app.api import assets, jobs, sessions
+from backend.app.api import assets, avatars, jobs, sessions
 from backend.app.config import settings
 from backend.app.database import Base, SessionLocal, engine, get_db
 from pipeline.reconstruct.colmap_cli import ColmapCudaBackend
@@ -56,6 +56,7 @@ app.mount(
 app.include_router(sessions.router)
 app.include_router(jobs.router)
 app.include_router(assets.router)
+app.include_router(avatars.router)
 
 
 @app.get("/health")

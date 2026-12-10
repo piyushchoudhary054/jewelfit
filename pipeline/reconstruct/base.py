@@ -11,10 +11,11 @@ from pathlib import Path
 class ReconstructionResult:
     mesh_glb_path: str
     point_count: int
-    mean_reprojection_error_px: float
+    mean_reprojection_error_px: float | None
     backend_name: str
     runtime_sec: float
     peak_vram_mb: float = 0.0
+    metrics: dict | None = None
 
 
 class ReconstructionBackend(ABC):

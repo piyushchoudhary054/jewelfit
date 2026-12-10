@@ -118,7 +118,7 @@ class ColmapCudaBackend(ReconstructionBackend):
         return ReconstructionResult(
             mesh_glb_path=str(out_glb),
             point_count=pt_count,
-            mean_reprojection_error_px=0.85,
+            mean_reprojection_error_px=None,
             backend_name="colmap_cuda",
             runtime_sec=elapsed,
         )

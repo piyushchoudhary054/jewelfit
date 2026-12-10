@@ -57,6 +57,28 @@ def test_consent_required_and_user_upload_queues_reconstruction(tmp_path, monkey
             f"/storage/samples/{body['session']['id']}/{stored_path.name}"
         ).status_code == 404
 
+        guided = client.post(
+            "/api/v1/sessions/upload",
+            data={
+                "consent": "true",
+                "view_names": ["front", "left_45", "right_45"],
+            },
+            files=[
+                ("files", ("front.png", image_bytes, "image/png")),
+                ("files", ("left.png", image_bytes, "image/png")),
+                ("files", ("right.png", image_bytes, "image/png")),
+            ],
+        )
+        assert guided.status_code == 201
+        guided_input = Path(guided.json()["session"]["input_path"])
+        manifest = (guided_input / "view_manifest.json").read_text(encoding="utf-8")
+        assert '"capture_mode": "guided_multi_view"' in manifest
+        assert {path.stem for path in guided_input.glob("*.png")} == {
+            "front",
+            "left_45",
+            "right_45",
+        }
+
 
 def test_health_and_session_lifecycle(tmp_path, monkeypatch):
     from backend.app import config
@@ -81,6 +103,10 @@ def test_health_and_session_lifecycle(tmp_path, monkeypatch):
             "Solitaire Halo Stud": ("solitaire_halo_stud.glb", "lobe"),
             "Classic Huggie Hoop": ("classic_huggie_hoop.glb", "lobe"),
             "Sculpted Helix Cuff": ("sculpted_helix_cuff.glb", "helix"),
+            "Diamond Nose Pin": ("diamond_nose_pin.glb", "nose_pin_left"),
+            "Gold Nath Ring": ("gold_nath_ring.glb", "nose_septum"),
+            "Gold Cuban Chain": ("gold_cuban_chain.glb", "neck_chain_curve"),
+            "Pendant Necklace": ("pendant_necklace.glb", "neck_chain_curve"),
         }
         returned_assets = {asset["name"]: asset for asset in assets}
         assert expected_assets.keys() <= returned_assets.keys()
@@ -123,6 +149,14 @@ def test_health_and_session_lifecycle(tmp_path, monkeypatch):
         avatar = trimesh.load(avatar_path, force="scene")
         assert {"head_skin", "eyeballs", "irises", "pupils", "hair_mesh"} <= set(avatar.geometry)
         assert "mediapipe_face" not in avatar.geometry
+        run_dir = tmp_path / "runs" / session_id
+        assert (run_dir / "face_texture.png").is_file()
+        assert (run_dir / "landmarks.json").is_file()
+        assert (run_dir / "anchors.json").is_file()
+        assert (run_dir / "quality_report.json").is_file()
+        avatars_res = client.get("/api/v1/avatars")
+        assert avatars_res.status_code == 200
+        assert any(item["session_id"] == session_id for item in avatars_res.json())
 
         hairstyle_res = client.post(
             f"/api/v1/sessions/{session_id}/hairstyle",

@@ -37,6 +37,9 @@ class FaceLandmarkObservation:
     eye_center_px: tuple[float, float]
     pixels_per_mm_x: float
     pixels_per_mm_y: float
+    view_name: str | None = None
+    yaw_deg: float = 0.0
+    quality_score: float = 0.0
 
 
 def _face_mesh_triangles(mp: Any) -> NDArray[np.int32]:
@@ -119,13 +122,14 @@ def ensure_face_landmarker_model(model_path: Path = MODEL_PATH) -> Path:
     return model_path
 
 
-def detect_face_observation(
+def detect_face_observations(
     image_paths: list[Path],
     model_path: Path = MODEL_PATH,
-) -> FaceLandmarkObservation | None:
-    """Return the most frontal detected face and its metric/image coordinates."""
+    view_names: dict[str, str] | None = None,
+) -> list[FaceLandmarkObservation]:
+    """Return all detected views in their own metric face coordinate frames."""
     if not image_paths:
-        return None
+        return []
 
     try:
         import mediapipe as mp
@@ -140,8 +144,7 @@ def detect_face_observation(
     )
     triangles = _face_mesh_triangles(mp)
 
-    best_score = -1.0
-    best_observation: FaceLandmarkObservation | None = None
+    observations: list[FaceLandmarkObservation] = []
     with mp.tasks.vision.FaceLandmarker.create_from_options(options) as landmarker:
         for image_path in image_paths:
             with Image.open(image_path) as image:
@@ -187,26 +190,47 @@ def detect_face_observation(
             frontal_score = eye_distance_px / face_width_px
             sharpness_score = sharpness / (sharpness + 500.0)
             frame_score = frontal_score * (0.65 + 0.35 * sharpness_score)
-            if frame_score <= best_score:
-                continue
 
             scale = 63.0 / eye_distance_px
             relative = np.empty_like(coordinates)
             relative[:, 0] = (coordinates[:, 0] - eye_center[0]) * width * scale
             relative[:, 1] = (eye_center[1] - coordinates[:, 1]) * height * scale
             relative[:, 2] = -(coordinates[:, 2] - eye_center[2]) * width * scale
-            best_score = frame_score
-            best_observation = FaceLandmarkObservation(
-                image_path=image_path,
-                points_xyz=relative,
-                normalized_xyz=coordinates,
-                triangles=triangles,
-                eye_center_px=(float(eye_center[0] * width), float(eye_center[1] * height)),
-                pixels_per_mm_x=1.0 / scale,
-                pixels_per_mm_y=1.0 / scale,
+            left_span = max(float(coordinates[1, 0] - coordinates[234, 0]), 1e-6)
+            right_span = max(float(coordinates[454, 0] - coordinates[1, 0]), 1e-6)
+            yaw_deg = float(
+                np.clip((left_span - right_span) / (left_span + right_span) * 70.0, -35.0, 35.0)
+            )
+            view_name = (view_names or {}).get(image_path.name)
+            if view_name is None and image_path.stem in {"front", "left_45", "right_45"}:
+                view_name = image_path.stem
+            observations.append(
+                FaceLandmarkObservation(
+                    image_path=image_path,
+                    points_xyz=relative,
+                    normalized_xyz=coordinates,
+                    triangles=triangles,
+                    eye_center_px=(float(eye_center[0] * width), float(eye_center[1] * height)),
+                    pixels_per_mm_x=1.0 / scale,
+                    pixels_per_mm_y=1.0 / scale,
+                    view_name=view_name,
+                    yaw_deg=yaw_deg,
+                    quality_score=frame_score,
+                )
             )
 
-    return best_observation
+    return observations
+
+
+def detect_face_observation(
+    image_paths: list[Path],
+    model_path: Path = MODEL_PATH,
+) -> FaceLandmarkObservation | None:
+    """Return the sharpest, most frontal detected face for single-view consumers."""
+    observations = detect_face_observations(image_paths, model_path)
+    if not observations:
+        return None
+    return max(observations, key=lambda observation: observation.quality_score)
 
 
 def detect_face_landmarks_3d(

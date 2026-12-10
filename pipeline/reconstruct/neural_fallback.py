@@ -8,6 +8,7 @@ back-projection and provides a pluggable hook for MASt3R / VGGT checkpoints
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import time
 
@@ -16,18 +17,19 @@ import numpy as np
 import trimesh
 
 from pipeline.reconstruct.base import ReconstructionBackend, ReconstructionResult
-from pipeline.landmarks.face_mesh import FaceLandmarkObservation, detect_face_observation
+from pipeline.landmarks.face_mesh import (
+    FaceLandmarkObservation,
+    detect_face_observation,
+    detect_face_observations,
+)
 from pipeline.landmarks.appearance_analyzer import (
     analyze_appearance,
     default_appearance,
     save_appearance,
 )
-from pipeline.reconstruct.face_texture import apply_skin_material
+from pipeline.reconstruct.face_texture import apply_face_texture, apply_skin_material
 from pipeline.templates.hair_builder import build_hair_mesh
 from pipeline.templates.flame_adapter import get_active_template
-
-
-_STUDIO_CLAY = [166, 171, 179]
 
 
 class NeuralFallbackBackend(ReconstructionBackend):
@@ -60,30 +62,76 @@ class NeuralFallbackBackend(ReconstructionBackend):
                 raise ValueError(f"Image exceeds max_image_size={max_image_size}: {(w, h)}")
 
         cameras_file = session_dir / "cameras.json"
-        face_observation: FaceLandmarkObservation | None = None
+        observations: list[FaceLandmarkObservation] = []
+        input_manifest_path = session_dir / "view_manifest.json"
+        input_manifest = (
+            json.loads(input_manifest_path.read_text(encoding="utf-8"))
+            if input_manifest_path.is_file()
+            else {}
+        )
+        view_names = {
+            Path(view["selected_file"]).name: view["view_name"]
+            for view in input_manifest.get("views", [])
+            if isinstance(view, dict)
+            and isinstance(view.get("selected_file"), str)
+            and isinstance(view.get("view_name"), str)
+        }
         if not cameras_file.exists():
-            face_observation = detect_face_observation(view_files)
-            if face_observation is None:
+            if len(view_files) == 1:
+                single_observation = detect_face_observation(view_files)
+                observations = [single_observation] if single_observation is not None else []
+            else:
+                observations = detect_face_observations(
+                    view_files,
+                    view_names=view_names,
+                )
+            if not observations:
                 raise ValueError(
                     "No face was detected in the uploaded images. Use a clear, "
                     "front-facing photo or video with the face visible."
                 )
+            front_index = next(
+                (index for index, item in enumerate(observations) if item.view_name == "front"),
+                max(
+                    range(len(observations)),
+                    key=lambda index: observations[index].quality_score
+                    / (1.0 + abs(observations[index].yaw_deg) / 45.0),
+                ),
+            )
+            observations = [
+                observations[front_index],
+                *[
+                    item
+                    for index, item in enumerate(observations)
+                    if index != front_index
+                ],
+            ]
+        face_observation = observations[0] if observations else None
 
         appearance = (
             analyze_appearance(face_observation)
             if face_observation is not None
             else default_appearance()
         )
+        if face_observation is not None:
+            brow_indices = [70, 63, 105, 66, 107, 336, 296, 334, 293, 300]
+            appearance["brow_top_y"] = float(
+                np.max(face_observation.points_xyz[brow_indices, 1])
+            )
         save_appearance(appearance, session_dir / "appearance.json")
-        shape_params = (
-            {
+        shape_params: dict = {}
+        if face_observation is not None:
+            shape_params = {
                 "face_landmarks_xyz": face_observation.points_xyz,
                 "face_type": appearance["face_type"],
                 "face_ratios": appearance["face_ratios"],
             }
-            if face_observation is not None
-            else {}
-        )
+            if len(observations) > 1:
+                shape_params["face_landmarks_views_xyz"] = [
+                    item.points_xyz for item in observations
+                ]
+                shape_params["front_view_index"] = 0
+
         template = get_active_template()
         generate_eye_meshes = getattr(template, "generate_eye_meshes", None)
         has_gnm_eyes = callable(generate_eye_meshes)
@@ -92,57 +140,107 @@ class NeuralFallbackBackend(ReconstructionBackend):
             # not form a watertight, texture-compatible head shell.
             base_mesh = template.generate_mesh(shape_params=shape_params)
             mesh = base_mesh
-            reproj_err = 0.72
         else:
             mesh = template.generate_mesh(shape_params=shape_params)
-            reproj_err = 1.15
-
+        reproj_err = None
         if face_observation is not None:
-            scene = apply_skin_material(
+            with Image.open(face_observation.image_path) as reference_image:
+                image_width, image_height = reference_image.size
+            design = np.column_stack(
+                (
+                    face_observation.points_xyz,
+                    np.ones(len(face_observation.points_xyz), dtype=np.float64),
+                )
+            )
+            projected = design @ np.asarray(appearance["photo_projection"], dtype=np.float64)
+            residual_px = (
+                projected - face_observation.normalized_xyz[:, :2]
+            ) * np.asarray([image_width, image_height], dtype=np.float64)
+            reproj_err = float(
+                np.mean(np.linalg.norm(residual_px, axis=1))
+            )
+
+        texture_path = session_dir / "face_texture.png"
+        if face_observation is not None:
+            scene = apply_face_texture(
                 mesh,
-                appearance["skin_rgb"],
-                observation=face_observation,
+                face_observation,
+                skin_rgb=appearance["skin_rgb"],
                 include_eyeballs=not has_gnm_eyes,
+                texture_path=texture_path,
+                observations=observations,
+                view_transforms=getattr(template, "last_view_transforms", []),
             )
         else:
             scene = apply_skin_material(mesh, appearance["skin_rgb"])
+            Image.new("RGB", (1024, 1024), tuple(appearance["skin_rgb"])).save(
+                texture_path,
+                format="PNG",
+            )
         if has_gnm_eyes:
             for eye_name, eye_mesh in generate_eye_meshes().items():
                 scene.add_geometry(eye_mesh, node_name=eye_name, geom_name=eye_name)
         hair_mesh = build_hair_mesh(
             mesh,
             appearance["hair_length"],
-            brow_top_y=(
-                float(
-                    np.max(
-                        face_observation.points_xyz[
-                            [70, 63, 105, 66, 107, 336, 296, 334, 293, 300],
-                            1,
-                        ]
-                    )
-                )
-                if face_observation is not None
-                else None
-            ),
+            brow_top_y=appearance.get("brow_top_y"),
+            hair_rgb=appearance["hair_color_rgb"],
         )
-        clay_material = trimesh.visual.material.PBRMaterial(
-            name="studio_clay",
-            baseColorFactor=_STUDIO_CLAY + [255],
-            metallicFactor=0.06,
-            roughnessFactor=0.52,
-        )
-        for geometry in scene.geometry.values():
-            geometry.visual = trimesh.visual.TextureVisuals(
-                material=clay_material
-            )
-        hair_mesh.visual = trimesh.visual.TextureVisuals(material=clay_material)
         scene.add_geometry(hair_mesh, node_name="hair_mesh", geom_name="hair_mesh")
 
         out_glb = session_dir / "reconstructed.glb"
         scene.export(out_glb)
 
+        capture_mode = input_manifest.get(
+            "capture_mode",
+            "single_view_low_ear_confidence" if len(observations) <= 1 else "multi_view_upload",
+        )
+        landmarks_document = {
+            "capture_mode": capture_mode,
+            "views": [
+                {
+                    "view_name": item.view_name,
+                    "image_name": item.image_path.name,
+                    "yaw_deg": item.yaw_deg,
+                    "quality_score": item.quality_score,
+                    "points_xyz": item.points_xyz.round(4).tolist(),
+                    "normalized_xyz": item.normalized_xyz.round(7).tolist(),
+                }
+                for item in observations
+            ],
+        }
+        (session_dir / "landmarks.json").write_text(
+            json.dumps(landmarks_document, indent=2),
+            encoding="utf-8",
+        )
+
         point_count = sum(len(geometry.vertices) for geometry in scene.geometry.values())
         elapsed = round(time.perf_counter() - t0, 3)
+        fit_metrics = getattr(template, "last_fit_metrics", {})
+        eye_distance_px = 0.0
+        if face_observation is not None:
+            with Image.open(face_observation.image_path) as reference_image:
+                image_width, image_height = reference_image.size
+            eye_distance_px = float(
+                np.linalg.norm(
+                    (face_observation.normalized_xyz[33, :2]
+                     - face_observation.normalized_xyz[263, :2])
+                    * np.asarray([image_width, image_height])
+                )
+            )
+        ear_confidence = (
+            min(0.95, 0.45 + 0.15 * max(0, len(observations) - 1))
+            if len(observations) > 1
+            else 0.3
+        )
+        metrics = {
+            **fit_metrics,
+            "capture_mode": capture_mode,
+            "view_count": len(observations),
+            "landmark_count": sum(len(item.points_xyz) for item in observations),
+            "scale_confidence": round(min(1.0, eye_distance_px / 80.0), 4),
+            "ear_visibility_confidence": round(ear_confidence, 4),
+        }
         return ReconstructionResult(
             mesh_glb_path=str(out_glb),
             point_count=int(point_count),
@@ -150,4 +248,5 @@ class NeuralFallbackBackend(ReconstructionBackend):
             backend_name="mediapipe_face_mesh" if face_observation is not None else "neural_fallback",
             runtime_sec=elapsed,
             peak_vram_mb=self._measure_vram_mb(),
+            metrics=metrics,
         )

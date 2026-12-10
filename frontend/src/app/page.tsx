@@ -2,44 +2,27 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import TryOnCanvas, { CameraPreset, MetalFinish } from "@/components/TryOnCanvas";
-import PhotoJewelryOverlay from "@/components/PhotoJewelryOverlay";
 import JewelryThumbnail from "@/components/JewelryThumbnail";
 import {
   API_BASE,
+  AttachmentTarget,
   AppearanceProfile,
   createAndRunSyntheticSession,
   EarAnchorsResponse,
+  GuidedView,
   getJewelryAssets,
   getReconstructionJob,
   getSessionAppearance,
   getSessionAnchors,
+  getSavedAvatarAnchors,
+  getSavedAvatars,
   JewelryAsset,
   ReconstructionJob,
+  SavedAvatar,
   updateSessionHairstyle,
   uploadScan,
 } from "@/lib/api";
 import type { AnchorFrame } from "@/lib/api";
-import type { PhotoProjection } from "@/components/TryOnCanvas";
-
-type PhotoBounds = { left: number; top: number; width: number; height: number };
-
-function unprojectPhotoAnchor(
-  uv: [number, number],
-  z: number,
-  projection: PhotoProjection
-): [number, number, number] | null {
-  const a = projection[0][0];
-  const b = projection[0][1];
-  const c = projection[1][0];
-  const d = projection[1][1];
-  const determinant = a * d - b * c;
-  if (!Number.isFinite(determinant) || Math.abs(determinant) < 1e-10) return null;
-
-  const du = uv[0] - z * projection[2][0] - projection[3][0];
-  const dv = uv[1] - z * projection[2][1] - projection[3][1];
-  return [(du * d - c * dv) / determinant, (a * dv - b * du) / determinant, z];
-}
-
 async function waitForReconstruction(
   jobId: string,
   onProgress: (job: ReconstructionJob) => void
@@ -62,14 +45,13 @@ export default function StudioPage() {
   const captureStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordingChunksRef = useRef<Blob[]>([]);
-  const photoStageRef = useRef<HTMLDivElement | null>(null);
-  const photoDragRef = useRef<{ pointerId: number; key: string; uv: [number, number] } | null>(null);
+  const recordingStartedAtRef = useRef<number | null>(null);
   const jewelryCarouselRef = useRef<HTMLDivElement | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [headGlbUrl, setHeadGlbUrl] = useState<string | null>(null);
   const [anchors, setAnchors] = useState<EarAnchorsResponse | null>(null);
   const [earSide, setEarSide] = useState<"left" | "right">("left");
-  const [target, setTarget] = useState<"lobe" | "helix">("lobe");
+  const [target, setTarget] = useState<AttachmentTarget>("lobe");
   const [jewelryAssets, setJewelryAssets] = useState<JewelryAsset[]>([]);
   const [selectedAssetId, setSelectedAssetId] = useState("");
   const [appearance, setAppearance] = useState<AppearanceProfile | null>(null);
@@ -79,20 +61,24 @@ export default function StudioPage() {
   const [offsetMm, setOffsetMm] = useState<[number, number, number]>([0, 0, 0]);
   const [pickLandmarkMode, setPickLandmarkMode] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadFiles, setUploadFiles] = useState<File[]>([]);
+  const [capturedViews, setCapturedViews] = useState<Partial<Record<GuidedView, File>>>({});
+  const [activeGuidedView, setActiveGuidedView] = useState<GuidedView>("front");
   const [consent, setConsent] = useState(false);
   const [jobStatus, setJobStatus] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
   const [cameraActive, setCameraActive] = useState(false);
   const [recording, setRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [liveQuality, setLiveQuality] = useState<{
+    initialized: boolean;
+    luma: number;
+    sharpness: number;
+  }>({ initialized: false, luma: 0, sharpness: 0 });
   const [uploadPreviewUrl, setUploadPreviewUrl] = useState<string | null>(null);
-  const [photoSize, setPhotoSize] = useState<{ width: number; height: number } | null>(null);
-  const [photoBounds, setPhotoBounds] = useState<PhotoBounds | null>(null);
-  const [comparisonPosition, setComparisonPosition] = useState(50);
   const [jewelrySize, setJewelrySize] = useState(1);
-  const [photoAnchorOverride, setPhotoAnchorOverride] = useState<{ key: string; uv: [number, number] } | null>(null);
   const [modelExpanded, setModelExpanded] = useState(false);
+  const [savedAvatars, setSavedAvatars] = useState<SavedAvatar[]>([]);
 
   useEffect(() => {
     return () => {
@@ -104,42 +90,85 @@ export default function StudioPage() {
       }
       captureStreamRef.current?.getTracks().forEach((track) => track.stop());
     };
+
   }, []);
 
   useEffect(() => {
-    if (!uploadFile) {
+    let active = true;
+    getSavedAvatars()
+      .then((avatars) => {
+        if (active) setSavedAvatars(avatars);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setErrorMessage(error instanceof Error ? error.message : "Could not load saved avatars.");
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const previewFile = uploadFiles.find((file) => file.type.startsWith("image/"));
+    if (!previewFile) {
       setUploadPreviewUrl(null);
       return;
     }
-    const url = URL.createObjectURL(uploadFile);
+    const url = URL.createObjectURL(previewFile);
     setUploadPreviewUrl(url);
     return () => URL.revokeObjectURL(url);
-  }, [uploadFile]);
+  }, [uploadFiles]);
 
   useEffect(() => {
-    const stage = photoStageRef.current;
-    if (!stage || !photoSize) {
-      setPhotoBounds(null);
+    if (!cameraActive) {
+      setLiveQuality({ initialized: false, luma: 0, sharpness: 0 });
       return;
     }
-    const updateBounds = () => {
-      const { width, height } = stage.getBoundingClientRect();
-      if (!width || !height) return;
-      const scale = Math.min(width / photoSize.width, height / photoSize.height);
-      const displayWidth = photoSize.width * scale;
-      const displayHeight = photoSize.height * scale;
-      setPhotoBounds({
-        left: (width - displayWidth) / 2,
-        top: (height - displayHeight) / 2,
-        width: displayWidth,
-        height: displayHeight,
-      });
+
+    const video = captureVideoRef.current;
+    const canvas = document.createElement("canvas");
+    canvas.width = 160;
+    canvas.height = 120;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!video || !context) return;
+
+    const sampleQuality = () => {
+      if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth) return;
+      context.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+      let lumaTotal = 0;
+      const gray = new Float32Array(canvas.width * canvas.height);
+      for (let pixel = 0; pixel < gray.length; pixel += 1) {
+        const index = pixel * 4;
+        const luma = 0.299 * data[index] + 0.587 * data[index + 1] + 0.114 * data[index + 2];
+        gray[pixel] = luma;
+        lumaTotal += luma;
+      }
+
+      let laplacianTotal = 0;
+      let laplacianSquaredTotal = 0;
+      let samples = 0;
+      for (let y = 1; y < canvas.height - 1; y += 1) {
+        for (let x = 1; x < canvas.width - 1; x += 1) {
+          const index = y * canvas.width + x;
+          const laplacian = gray[index - canvas.width] + gray[index - 1]
+            + gray[index + 1] + gray[index + canvas.width] - 4 * gray[index];
+          laplacianTotal += laplacian;
+          laplacianSquaredTotal += laplacian * laplacian;
+          samples += 1;
+        }
+      }
+      const luma = lumaTotal / gray.length;
+      const meanLaplacian = laplacianTotal / samples;
+      const sharpness = laplacianSquaredTotal / samples - meanLaplacian * meanLaplacian;
+      setLiveQuality({ initialized: true, luma, sharpness });
     };
-    const observer = new ResizeObserver(updateBounds);
-    observer.observe(stage);
-    updateBounds();
-    return () => observer.disconnect();
-  }, [photoSize]);
+
+    const timer = window.setInterval(sampleQuality, 700);
+    sampleQuality();
+    return () => window.clearInterval(timer);
+  }, [cameraActive]);
 
   useEffect(() => {
     let active = true;
@@ -166,7 +195,7 @@ export default function StudioPage() {
   }, []);
 
   useEffect(() => {
-    if (recordingSeconds >= 60 && recorderRef.current?.state === "recording") {
+    if (recordingSeconds >= 8 && recorderRef.current?.state === "recording") {
       recorderRef.current.stop();
     }
   }, [recordingSeconds]);
@@ -221,16 +250,15 @@ export default function StudioPage() {
     setJobStatus("");
   };
 
-  const setSourceMedia = (file: File | null) => {
-    setUploadFile(file);
+  const setSourceMedia = (media: File | File[] | null, preserveGuidedViews = false) => {
+    const files = media ? (Array.isArray(media) ? media : [media]) : [];
+    setUploadFiles(files);
+    if (!preserveGuidedViews) setCapturedViews({});
     setSessionId(null);
     setHeadGlbUrl(null);
     setAnchors(null);
     setAppearance(null);
-    setPhotoSize(null);
     setPickLandmarkMode(false);
-    setPhotoAnchorOverride(null);
-    photoDragRef.current = null;
   };
 
   const applyAppearanceProfile = (profile: AppearanceProfile) => {
@@ -279,6 +307,50 @@ export default function StudioPage() {
     }, "image/jpeg", 0.92);
   };
 
+  const captureGuidedView = () => {
+    const video = captureVideoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setErrorMessage("Wait for the camera preview before capturing.");
+      return;
+    }
+
+    const scale = Math.min(1, 1024 / Math.max(video.videoWidth, video.videoHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
+    const context = canvas.getContext("2d");
+    if (!context) {
+      setErrorMessage("Could not prepare the guided-view photo.");
+      return;
+    }
+
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        setErrorMessage("Could not encode the guided-view photo.");
+        return;
+      }
+      const file = new File([blob], `jewelfit_${activeGuidedView}_${Date.now()}.jpg`, {
+        type: "image/jpeg",
+      });
+      const nextViews = { ...capturedViews, [activeGuidedView]: file };
+      setCapturedViews(nextViews);
+      const orderedFiles = (["front", "left_45", "right_45"] as const)
+        .map((view) => nextViews[view])
+        .filter((viewFile): viewFile is File => Boolean(viewFile));
+      setSourceMedia(orderedFiles, true);
+      const nextView = (["front", "left_45", "right_45"] as const)
+        .find((view) => !nextViews[view]);
+      if (nextView) setActiveGuidedView(nextView);
+      setErrorMessage("");
+      setJobStatus(
+        orderedFiles.length === 3
+          ? "All three views captured. Confirm consent and upload for reconstruction."
+          : `${activeGuidedView.replace("_", " ")} view captured. Continue with the next guided pose.`,
+      );
+    }, "image/jpeg", 0.92);
+  };
+
   const startRecording = () => {
     const stream = captureStreamRef.current;
     if (!stream || !("MediaRecorder" in window)) {
@@ -301,6 +373,10 @@ export default function StudioPage() {
         setErrorMessage("Camera recording failed. Try capturing a photo instead.");
       };
       recorder.onstop = () => {
+        const durationMs = recordingStartedAtRef.current
+          ? Date.now() - recordingStartedAtRef.current
+          : 0;
+        recordingStartedAtRef.current = null;
         const type = recorder.mimeType || "video/webm";
         const videoFile = new File(
           recordingChunksRef.current,
@@ -314,6 +390,10 @@ export default function StudioPage() {
           setErrorMessage("The camera recording was empty.");
           return;
         }
+        if (durationMs < 5000) {
+          setErrorMessage("Record at least 5 seconds to capture a turntable sequence.");
+          return;
+        }
         if (videoFile.size > 250 * 1024 * 1024) {
           setErrorMessage("Recording exceeded 250 MB. Try a shorter video.");
           return;
@@ -322,6 +402,7 @@ export default function StudioPage() {
         setErrorMessage("");
         setJobStatus("Video captured locally. Confirm consent, then upload it for reconstruction.");
       };
+      recordingStartedAtRef.current = Date.now();
       recorder.start(500);
       recorderRef.current = recorder;
       setRecordingSeconds(0);
@@ -343,6 +424,7 @@ export default function StudioPage() {
       setHeadGlbUrl(`${API_BASE}/storage/runs/${session.id}/reconstructed.glb`);
       setAnchors(await getSessionAnchors(session.id));
       applyAppearanceProfile(await getSessionAppearance(session.id));
+      setSavedAvatars(await getSavedAvatars());
       setJobStatus("Synthetic reconstruction complete.");
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not run the synthetic scan.");
@@ -352,9 +434,17 @@ export default function StudioPage() {
   };
 
   const handleUpload = async () => {
-    if (!uploadFile || !consent) return;
-    if (uploadFile.size > 250 * 1024 * 1024) {
+    if (!uploadFiles.length || !consent) return;
+    if (uploadFiles.length !== 1 && uploadFiles.length !== 3) {
+      setErrorMessage("Choose one photo/video or exactly three guided-view photos.");
+      return;
+    }
+    if (uploadFiles.reduce((total, file) => total + file.size, 0) > 250 * 1024 * 1024) {
       setErrorMessage("Choose a photo or video smaller than 250 MB.");
+      return;
+    }
+    if (uploadFiles.length === 3 && uploadFiles.some((file) => !file.type.startsWith("image/"))) {
+      setErrorMessage("Guided multi-view capture accepts three photos, not videos.");
       return;
     }
 
@@ -362,7 +452,7 @@ export default function StudioPage() {
     setErrorMessage("");
     setJobStatus("Uploading media...");
     try {
-      const { session, job } = await uploadScan(uploadFile, consent);
+      const { session, job } = await uploadScan(uploadFiles, consent);
       setSessionId(session.id);
       setJobStatus("Upload saved locally. Reconstructing the face...");
       await waitForReconstruction(job.id, (currentJob) => {
@@ -379,6 +469,7 @@ export default function StudioPage() {
         setHeadGlbUrl(`${API_BASE}/storage/runs/${session.id}/reconstructed.glb?v=${Date.now()}`);
       }
       applyAppearanceProfile(profile);
+      setSavedAvatars(await getSavedAvatars());
       setJobStatus("Face reconstruction complete. Adjust the ear anchor if needed.");
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not reconstruct this upload.");
@@ -390,16 +481,28 @@ export default function StudioPage() {
 
   const handlePickPoint = async (xyz: [number, number, number]) => {
     if (!sessionId) return;
-    const landmarkKey = target === "lobe" ? "lobe_tip" : "helix_apex";
+    const body = target === "lobe" || target === "helix"
+      ? {
+          [earSide]: {
+            [target === "lobe" ? "lobe_tip" : "helix_apex"]: {
+              position_xyz: xyz,
+            },
+          },
+        }
+      : target.startsWith("nose_")
+        ? { nose: { [target]: { position_xyz: xyz } } }
+        : {
+            neck: {
+              neck_chain_curve: (anchors?.neck?.neck_chain_curve ?? []).map(
+                (frame, index) => index === 6 ? { ...frame, position_xyz: xyz } : frame,
+              ),
+            },
+          };
     try {
       const res = await fetch(`${API_BASE}/api/v1/sessions/${sessionId}/anchors`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          [earSide]: {
-            [landmarkKey]: { position_xyz: xyz },
-          },
-        }),
+        body: JSON.stringify(body),
       });
       if (!res.ok) {
         const body = await res.json().catch(() => null);
@@ -412,102 +515,22 @@ export default function StudioPage() {
     }
   };
 
-  const photoUvFromPointer = (
-    event: React.PointerEvent<HTMLDivElement>,
-    clampToImage: boolean
-  ): [number, number] | null => {
-    if (!photoBounds || !photoStageRef.current) return null;
-    const stage = photoStageRef.current;
-    const bounds = stage.getBoundingClientRect();
-    const imageX = event.clientX - bounds.left - photoBounds.left;
-    const imageY = event.clientY - bounds.top - photoBounds.top;
-    if (!clampToImage && (imageX < 0 || imageY < 0 || imageX > photoBounds.width || imageY > photoBounds.height)) {
-      return null;
-    }
-    return [
-      Math.min(0.99, Math.max(0.01, imageX / photoBounds.width)),
-      Math.min(0.99, Math.max(0.01, imageY / photoBounds.height)),
-    ];
-  };
-
-  const handlePhotoPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!photoUrl || !activeAnchor || event.button !== 0) return;
-    if (event.target instanceof Element && event.target.closest("[data-photo-placement-block]")) return;
-    const uv = photoUvFromPointer(event, false);
-    if (!uv) return;
-    const key = `${earSide}:${target}`;
-    photoDragRef.current = { pointerId: event.pointerId, key, uv };
-    event.currentTarget.setPointerCapture(event.pointerId);
-    setPhotoAnchorOverride({ key, uv });
+  const loadSavedAvatar = async (avatar: SavedAvatar) => {
+    setLoading(true);
     setErrorMessage("");
-  };
-
-  const handlePhotoPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    const drag = photoDragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const uv = photoUvFromPointer(event, true);
-    if (!uv) return;
-    drag.uv = uv;
-    setPhotoAnchorOverride({ key: drag.key, uv });
-  };
-
-  const handlePhotoPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
-    const drag = photoDragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const uv = photoUvFromPointer(event, true) ?? drag.uv;
-    photoDragRef.current = null;
-    setPhotoAnchorOverride({ key: drag.key, uv });
-    if (!appearance?.photo_projection || !activeAnchor) return;
-    const xyz = unprojectPhotoAnchor(uv, activeAnchor.position_xyz[2], appearance.photo_projection);
-    if (!xyz) {
-      setErrorMessage("Photo anchor moved locally, but its 3D projection is not stable enough to save.");
-      return;
-    }
-    void handlePickPoint(xyz);
-  };
-
-  const updateComparisonFromPointer = (clientX: number) => {
-    const stage = photoStageRef.current;
-    if (!stage) return;
-    const bounds = stage.getBoundingClientRect();
-    const percentage = ((clientX - bounds.left) / bounds.width) * 100;
-    setComparisonPosition(Math.min(100, Math.max(0, percentage)));
-  };
-
-  const handleDividerPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    event.stopPropagation();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    updateComparisonFromPointer(event.clientX);
-  };
-
-  const handleDividerPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    event.stopPropagation();
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      updateComparisonFromPointer(event.clientX);
-    }
-  };
-
-  const handleDividerPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
-    event.stopPropagation();
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-  };
-
-  const handleDividerKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
-      event.preventDefault();
-      setComparisonPosition((value) => Math.max(0, value - 2));
-    } else if (event.key === "ArrowRight" || event.key === "ArrowUp") {
-      event.preventDefault();
-      setComparisonPosition((value) => Math.min(100, value + 2));
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      setComparisonPosition(0);
-    } else if (event.key === "End") {
-      event.preventDefault();
-      setComparisonPosition(100);
+    setUploadFiles([]);
+    setCapturedViews({});
+    try {
+      setSessionId(avatar.session_id);
+      setHeadGlbUrl(new URL(avatar.head_url, API_BASE).toString());
+      setAnchors(await getSavedAvatarAnchors(avatar.session_id));
+      applyAppearanceProfile(await getSessionAppearance(avatar.session_id));
+      setPickLandmarkMode(false);
+      setJobStatus(`Loaded saved ${avatar.name} avatar.`);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Could not reload this saved avatar.");
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -518,7 +541,7 @@ export default function StudioPage() {
     });
   };
 
-  const handleTargetChange = (nextTarget: "lobe" | "helix") => {
+  const handleTargetChange = (nextTarget: AttachmentTarget) => {
     setTarget(nextTarget);
     const targetAsset = jewelryAssets.find((asset) => asset.anchor_target === nextTarget);
     if (targetAsset) setSelectedAssetId(targetAsset.id);
@@ -537,25 +560,29 @@ export default function StudioPage() {
     }
   };
 
-  const activeAnchor = anchors?.ears?.[earSide]?.targets?.[target] ?? null;
-  const photoAnchorKey = `${earSide}:${target}`;
-  const photoAnchor = photoAnchorOverride?.key === photoAnchorKey
-    ? photoAnchorOverride.uv
-    : anchors?.photo_anchors_2d?.[earSide]?.[target]
-      ?? appearance?.photo_anchors_2d?.[earSide]?.[target]
-      ?? null;
+  const activeAnchor = target === "lobe" || target === "helix"
+    ? anchors?.ears?.[earSide]?.targets?.[target] ?? null
+    : target.startsWith("nose_")
+      ? anchors?.nose?.[target] ?? null
+      : anchors?.neck?.neck_chain_curve?.[6] ?? null;
   const selectedAsset = jewelryAssets.find((asset) => asset.id === selectedAssetId) ?? null;
   const orderedJewelryAssets = [...jewelryAssets].sort((a, b) => {
-    const order = ["Royal Jhumka", "Classic Huggie Hoop", "Solitaire Halo Stud", "Sculpted Helix Cuff"];
+    const order = [
+      "Royal Jhumka",
+      "Solitaire Halo Stud",
+      "Classic Huggie Hoop",
+      "Sculpted Helix Cuff",
+      "Diamond Nose Pin",
+      "Gold Nath Ring",
+      "Gold Cuban Chain",
+      "Pendant Necklace",
+    ];
     return order.indexOf(a.name) - order.indexOf(b.name);
   });
   const jewelryGlbUrl = selectedAsset
     ? new URL(selectedAsset.glb_url, `${API_BASE}/`).toString()
     : null;
-  const overlayHeightRatio = selectedAsset?.category === "jhumka" || selectedAsset?.category === "hoop"
-    ? 54 / 220
-    : 26 / 220;
-  const photoUrl = uploadFile?.type.startsWith("image/") && uploadPreviewUrl
+  const photoUrl = uploadFiles.some((file) => file.type.startsWith("image/")) && uploadPreviewUrl
     ? uploadPreviewUrl
     : appearance?.reference_image_name && sessionId
       ? `${API_BASE}/storage/runs/${sessionId}/selected_views/${encodeURIComponent(appearance.reference_image_name)}`
@@ -569,7 +596,7 @@ export default function StudioPage() {
     padding: "9px 13px",
     cursor: "pointer",
   };
-  const photoModelCard: React.CSSProperties = modelExpanded
+  const modelCard: React.CSSProperties = modelExpanded
     ? {
         position: "fixed",
         inset: 16,
@@ -582,12 +609,11 @@ export default function StudioPage() {
         flexDirection: "column",
       }
     : {
-        position: "absolute",
-        right: 14,
-        bottom: 14,
-        zIndex: 5,
-        width: 220,
-        height: 260,
+        position: "relative",
+        width: "100%",
+        height: "100%",
+      minHeight: 0,
+      overflow: "hidden",
         boxSizing: "border-box",
         background: "rgba(17, 20, 26, 0.94)",
         padding: 10,
@@ -608,9 +634,19 @@ export default function StudioPage() {
         <input
           ref={fileInputRef}
           type="file"
+          multiple
           accept="image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/x-msvideo,video/x-matroska,video/webm"
           onChange={(event) => {
-            setSourceMedia(event.target.files?.[0] ?? null);
+            const files = Array.from(event.target.files ?? []);
+            if (files.length === 2 || files.length > 3) {
+              setErrorMessage("Choose one photo/video or exactly three photos in front, left 45°, right 45° order.");
+              return;
+            }
+            if (files.length === 3 && files.some((file) => !file.type.startsWith("image/"))) {
+              setErrorMessage("Guided multi-view upload requires three photos.");
+              return;
+            }
+            setSourceMedia(files);
             setErrorMessage("");
           }}
           style={{ display: "none" }}
@@ -670,134 +706,119 @@ export default function StudioPage() {
       </header>
 
       <section
-        aria-label="Before and after jewelry try-on"
-        style={{ position: "relative", marginBottom: 18 }}
+        aria-label="Side-by-side photo and 3D try-on studio"
+        style={{
+          display: "grid",
+          gridTemplateColumns: "minmax(280px, 0.72fr) minmax(0, 1.28fr)",
+          gap: 12,
+          height: "min(72vh, 760px)",
+          minHeight: 500,
+          marginBottom: 18,
+        }}
       >
         <div
-          ref={photoStageRef}
-          onPointerDown={handlePhotoPointerDown}
-          onPointerMove={handlePhotoPointerMove}
-          onPointerUp={handlePhotoPointerUp}
-          onPointerCancel={handlePhotoPointerUp}
           style={{
             position: "relative",
             width: "100%",
-            height: "min(58vh, 620px)",
-            minHeight: 360,
+            height: "100%",
+            minHeight: 0,
             overflow: "hidden",
             borderRadius: 16,
             border: "1px solid #2d323d",
             background: "radial-gradient(ellipse at 50% 42%, #262932 0%, #11141a 72%)",
-            cursor: photoUrl && activeAnchor ? "crosshair" : "default",
-            touchAction: photoUrl && activeAnchor ? "none" : "auto",
           }}
         >
+          <div style={{ position: "absolute", left: 14, right: 14, top: 14, zIndex: 2, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <strong style={{ fontSize: 13 }}>{cameraActive ? "Live Capture" : "Reference Photo"}</strong>
+            <span style={{ color: "#aab2bf", fontSize: 11 }}>{uploadFiles.length === 3 ? "3 guided views selected" : "Front / Left 45° / Right 45°"}</span>
+          </div>
+          <video
+            ref={captureVideoRef}
+            autoPlay
+            muted
+            playsInline
+            aria-label="Live camera preview"
+            style={{
+              display: cameraActive ? "block" : "none",
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              objectFit: "cover",
+              borderRadius: 16,
+              background: "#0b0d11",
+              transform: "scaleX(-1)",
+            }}
+          />
           {photoUrl && (
             <img
               src={photoUrl}
               alt="Original face photo for virtual jewelry try-on"
-              onLoad={(event) => setPhotoSize({
-                width: event.currentTarget.naturalWidth,
-                height: event.currentTarget.naturalHeight,
-              })}
+              hidden={cameraActive}
               style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain" }}
             />
           )}
-          {!photoUrl && (
+          {!photoUrl && !cameraActive && (
             <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", color: "#9aa4b2", textAlign: "center", padding: 24 }}>
               <div>
                 <strong style={{ display: "block", color: "#e5e7eb", marginBottom: 8 }}>Your photo becomes the try-on stage</strong>
-                Upload a face photo or capture one live, then reconstruct to place jewelry on your image.
+                Upload a face photo or capture three guided views to create a reusable 3D avatar.
               </div>
             </div>
           )}
-          {photoUrl && photoBounds && activeAnchor && photoAnchor && (
-            <div
-              aria-label="After view with jewelry"
-              style={{
-                position: "absolute",
-                inset: 0,
-                clipPath: `inset(0 0 0 ${comparisonPosition}%)`,
-                pointerEvents: "none",
-              }}
-            >
-              <div style={{ position: "absolute", left: photoBounds.left, top: photoBounds.top, width: photoBounds.width, height: photoBounds.height }}>
-                <PhotoJewelryOverlay
-                  jewelryGlbUrl={jewelryGlbUrl}
-                  photoAnchor={photoAnchor}
-                  faceWidthNorm={appearance?.face_width_norm ?? null}
-                  headPose={appearance?.head_pose}
-                  metalFinish={metalFinish}
-                  sizeScale={jewelrySize}
-                  heightRatio={overlayHeightRatio}
-                  onError={setErrorMessage}
-                />
+          <div style={{ position: "absolute", left: 14, right: 14, bottom: 14, zIndex: 2, display: "grid", gap: 8 }}>
+            {cameraActive && (
+              <div style={{ padding: 9, borderRadius: 10, background: "rgba(7,9,12,.78)", color: "#e5e7eb", fontSize: 11 }}>
+                Pose: {activeGuidedView === "front" ? "front" : activeGuidedView === "left_45" ? "left 45°" : "right 45°"}
+                {" · "}Lighting {liveQuality.initialized && liveQuality.luma >= 30 && liveQuality.luma <= 220 ? "good" : "adjust"}
+                {" · "}Focus {liveQuality.initialized && liveQuality.sharpness >= 8 ? "good" : "hold still"}
               </div>
+            )}
+            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 6 }}>
+              {cameraActive ? (
+                <>
+                  {([
+                    ["front", "Front"],
+                    ["left_45", "Left 45°"],
+                    ["right_45", "Right 45°"],
+                  ] as const).map(([view, label]) => (
+                    <button
+                      key={view}
+                      type="button"
+                      aria-pressed={activeGuidedView === view}
+                      onClick={() => setActiveGuidedView(view)}
+                      disabled={recording || loading}
+                      style={{
+                        ...controlButton,
+                        padding: "7px 9px",
+                        borderColor: activeGuidedView === view ? "#f5c96b" : "#343943",
+                        background: "rgba(17,20,26,.92)",
+                      }}
+                    >
+                      {capturedViews[view] ? "✓ " : ""}{label}
+                    </button>
+                  ))}
+                  <button type="button" onClick={captureGuidedView} disabled={recording || loading} style={controlButton}>
+                    Capture view
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button type="button" onClick={() => fileInputRef.current?.click()} style={{ ...controlButton, background: "#f5c96b", color: "#171717", fontWeight: 700 }}>
+                    Upload Photo
+                  </button>
+                  <button type="button" onClick={startCamera} disabled={loading} style={controlButton}>
+                    Start Guided Capture
+                  </button>
+                </>
+              )}
             </div>
-          )}
-          {photoUrl && (
-            <>
-              <span style={{ position: "absolute", left: 16, top: 16, zIndex: 3, padding: "7px 12px", borderRadius: 20, background: "rgba(7,9,12,.78)", border: "1px solid rgba(255,255,255,.2)", fontSize: 12, fontWeight: 700, pointerEvents: "none" }}>BEFORE</span>
-              <span style={{ position: "absolute", right: 16, top: 16, zIndex: 3, padding: "7px 12px", borderRadius: 20, background: "rgba(245,201,107,.94)", color: "#171717", fontSize: 12, fontWeight: 700, pointerEvents: "none" }}>AFTER</span>
-              <div
-                aria-hidden="true"
-                style={{
-                  position: "absolute",
-                  top: 0,
-                  bottom: 0,
-                  left: `${comparisonPosition}%`,
-                  zIndex: 4,
-                  width: 2,
-                  background: "#fff",
-                  boxShadow: "0 0 10px rgba(0,0,0,.65)",
-                  pointerEvents: "none",
-                }}
-              />
-              <div
-                role="slider"
-                aria-label="Before and after comparison"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={Math.round(comparisonPosition)}
-                tabIndex={0}
-                onPointerDown={handleDividerPointerDown}
-                onPointerMove={handleDividerPointerMove}
-                onPointerUp={handleDividerPointerUp}
-                onPointerCancel={handleDividerPointerUp}
-                onKeyDown={handleDividerKeyDown}
-                style={{
-                  position: "absolute",
-                  left: `${comparisonPosition}%`,
-                  top: "50%",
-                  zIndex: 6,
-                  width: 42,
-                  height: 42,
-                  transform: "translate(-50%, -50%)",
-                  display: "grid",
-                  placeItems: "center",
-                  borderRadius: "50%",
-                  border: "2px solid #fff",
-                  background: "rgba(17,20,26,.88)",
-                  color: "#fff",
-                  boxShadow: "0 3px 14px rgba(0,0,0,.42)",
-                  cursor: "ew-resize",
-                  touchAction: "none",
-                  userSelect: "none",
-                  fontSize: 17,
-                  fontWeight: 700,
-                }}
-              >
-                ‹ ›
-              </div>
-            </>
-          )}
+          </div>
         </div>
 
-        {headGlbUrl && (
-          <section
-            aria-label="3D Model picture in picture"
-            data-photo-placement-block
-            style={photoModelCard}
+        <section
+            aria-label="Interactive 3D model viewer"
+            style={modelCard}
           >
             <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "2px 2px 8px" }}>
               <strong style={{ fontSize: 13 }}>3D Model</strong>
@@ -810,11 +831,9 @@ export default function StudioPage() {
                 </button>
               </div>
             </header>
-            <div style={{ flex: modelExpanded ? 1 : undefined, minHeight: 0, height: modelExpanded ? undefined : 200 }}>
+            <div style={{ flex: 1, minHeight: 0, height: modelExpanded ? undefined : "calc(100% - 34px)" }}>
               <TryOnCanvas
-                key="model-preview"
-                viewMode="model"
-                canvasHeight={modelExpanded ? "calc(100vh - 92px)" : "200px"}
+                canvasHeight={modelExpanded ? "calc(100vh - 92px)" : "100%"}
                 headGlbUrl={headGlbUrl}
                 jewelryGlbUrl={jewelryGlbUrl}
                 anchor={activeAnchor}
@@ -822,6 +841,7 @@ export default function StudioPage() {
                 cameraPreset={cameraPreset}
                 earSide={earSide}
                 anchorTarget={target}
+                jewelryScale={jewelrySize}
                 offsetMm={offsetMm}
                 pickLandmarkMode={pickLandmarkMode}
                 onPickPoint={handlePickPoint}
@@ -829,10 +849,7 @@ export default function StudioPage() {
               />
             </div>
           </section>
-        )}
       </section>
-
-      {photoUrl && <p style={{ margin: "-8px 4px 12px", color: "#aab2bf", fontSize: 12 }}>Click or drag on the photo to place the jewelry; drag the center handle to compare.</p>}
 
       <section
         aria-label="Jewelry Carousel"
@@ -878,7 +895,13 @@ export default function StudioPage() {
                   <JewelryThumbnail url={thumbnailUrl} finish={metalFinish} name={asset.name} />
                 </span>
                 <span style={{ display: "block", fontSize: 11, fontWeight: 700, whiteSpace: "nowrap" }}>{asset.name}</span>
-                <span style={{ display: "block", marginTop: 2, color: "#9aa4b2", fontSize: 9 }}>{asset.anchor_target === "helix" ? "Helix cuff" : "Lobe jewelry"}</span>
+                <span style={{ display: "block", marginTop: 2, color: "#9aa4b2", fontSize: 9 }}>
+                  {asset.category === "nose_pin" || asset.category === "nose_ring"
+                    ? "Nose jewelry"
+                    : asset.category === "necklace"
+                      ? "Necklace"
+                      : asset.anchor_target === "helix" ? "Helix cuff" : "Earring"}
+                </span>
               </button>
             );
           })}
@@ -903,37 +926,89 @@ export default function StudioPage() {
       <section aria-label="Upload or capture a face photo" style={{ padding: 14, marginBottom: 16, border: "1px solid #2d323d", borderRadius: 14, background: "#151820" }}>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
           <div style={{ flex: "1 1 300px", fontSize: 13 }}>
-            <span style={{ display: "block", marginBottom: 6, color: "#cbd5e1" }}>Photo or turntable video (max 250 MB)</span>
-            <span style={{ color: "#9aa4b2", fontSize: 12 }}>{uploadFile?.name ?? "No media selected"}</span>
+            <span style={{ display: "block", marginBottom: 6, color: "#cbd5e1" }}>One photo/video or three guided photos (250 MB total max)</span>
+            <span style={{ color: "#9aa4b2", fontSize: 12 }}>
+              {uploadFiles.length ? uploadFiles.map((file) => file.name).join(" • ") : "No media selected"}
+            </span>
+            <span style={{ display: "block", marginTop: 4, color: "#778293", fontSize: 11 }}>
+              For three photos, select front, left 45°, then right 45°.
+            </span>
             <button type="button" onClick={() => fileInputRef.current?.click()} style={{ ...controlButton, display: "block", marginTop: 8, padding: "7px 10px", fontSize: 12 }}>Choose media</button>
           </div>
+          <label style={{ flex: "1 1 220px", display: "grid", gap: 5, color: "#cbd5e1", fontSize: 12 }}>
+            Reuse a saved avatar
+            <select
+              aria-label="Saved avatar"
+              value=""
+              onChange={(event) => {
+                const avatar = savedAvatars.find((item) => item.session_id === event.target.value);
+                if (avatar) void loadSavedAvatar(avatar);
+              }}
+              disabled={loading || savedAvatars.length === 0}
+              style={{ ...controlButton, width: "100%" }}
+            >
+              <option value="">{savedAvatars.length ? "Select saved avatar…" : "No saved avatars yet"}</option>
+              {savedAvatars.map((avatar) => (
+                <option key={avatar.session_id} value={avatar.session_id}>
+                  {avatar.name}
+                </option>
+              ))}
+            </select>
+          </label>
           <label style={{ flex: "1 1 300px", fontSize: 12, color: "#cbd5e1" }}>
             <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} style={{ marginRight: 8 }} />
             I consent to local processing; media stays on this machine.
           </label>
-          <button type="button" onClick={handleUpload} disabled={loading || recording || !uploadFile || !consent} style={controlButton}>
+          <button type="button" onClick={handleUpload} disabled={loading || recording || !uploadFiles.length || !consent} style={controlButton}>
             {loading ? "Processing..." : "Upload & Reconstruct"}
           </button>
         </div>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, marginTop: 12, paddingTop: 12, borderTop: "1px solid #2d323d" }}>
           <span style={{ flexBasis: "100%", fontSize: 12, color: "#9aa4b2" }}>Or capture yourself live. Camera access stays in this browser until you upload.</span>
-          <video
-            ref={captureVideoRef}
-            autoPlay
-            muted
-            playsInline
-            aria-label="Live camera preview"
-            style={{ display: cameraActive ? "block" : "none", width: "min(100%, 360px)", maxHeight: 220, borderRadius: 9, background: "#0b0d11", transform: "scaleX(-1)" }}
-          />
           {!cameraActive ? (
             <button type="button" onClick={startCamera} disabled={loading} style={controlButton}>Start live camera</button>
           ) : (
             <>
-              <button type="button" onClick={capturePhoto} disabled={recording || loading} style={controlButton}>Capture photo</button>
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                {([
+                  ["front", "Front"],
+                  ["left_45", "Left 45°"],
+                  ["right_45", "Right 45°"],
+                ] as const).map(([view, label]) => (
+                  <button
+                    key={view}
+                    type="button"
+                    aria-pressed={activeGuidedView === view}
+                    onClick={() => setActiveGuidedView(view)}
+                    disabled={recording || loading}
+                    style={{
+                      ...controlButton,
+                      padding: "7px 9px",
+                      borderColor: activeGuidedView === view ? "#f5c96b" : "#343943",
+                      color: capturedViews[view] ? "#86efac" : undefined,
+                    }}
+                  >
+                    {capturedViews[view] ? "✓ " : ""}{label}
+                  </button>
+                ))}
+              </div>
+              <div aria-label={`Pose guidance: target yaw ${activeGuidedView === "front" ? 0 : activeGuidedView === "left_45" ? -45 : 45} degrees`} style={{ display: "flex", alignItems: "center", gap: 8, color: "#cbd5e1", fontSize: 12 }}>
+                <span aria-hidden="true" style={{ display: "grid", placeItems: "center", width: 34, height: 34, border: "1px solid #566171", borderRadius: "50%", color: "#f5c96b", fontSize: 20, transform: `rotate(${activeGuidedView === "left_45" ? -45 : activeGuidedView === "right_45" ? 45 : 0}deg)` }}>↑</span>
+                Aim for {activeGuidedView === "front" ? "front (0°)" : activeGuidedView === "left_45" ? "left 45°" : "right 45°"}
+              </div>
+              <button type="button" onClick={captureGuidedView} disabled={recording || loading} style={controlButton}>
+                Capture {activeGuidedView.replace("_", " ")} view
+              </button>
+              <button type="button" onClick={capturePhoto} disabled={recording || loading} style={controlButton}>Capture single photo</button>
+              <div role="status" style={{ color: "#cbd5e1", fontSize: 11 }}>
+                Lighting: {liveQuality.initialized && liveQuality.luma >= 30 && liveQuality.luma <= 220 ? "good" : "adjust light"}
+                {" · "}
+                Sharpness: {liveQuality.initialized && liveQuality.sharpness >= 8 ? "good" : "hold still"}
+              </div>
               {recording ? (
-                <button type="button" onClick={() => recorderRef.current?.stop()} disabled={loading} style={controlButton}>Stop recording ({recordingSeconds}s)</button>
+                <button type="button" onClick={() => recorderRef.current?.stop()} disabled={loading || recordingSeconds < 5} style={controlButton}>Stop video ({recordingSeconds}s / 8s)</button>
               ) : (
-                <button type="button" onClick={startRecording} disabled={loading} style={controlButton}>Record turntable video (max 60s)</button>
+                <button type="button" onClick={startRecording} disabled={loading} style={controlButton}>Record turntable video (5–8s)</button>
               )}
               <button type="button" onClick={stopCamera} disabled={recording || loading} style={controlButton}>Turn camera off</button>
             </>
@@ -971,6 +1046,25 @@ export default function StudioPage() {
           <option value="short">Short Smart</option>
           <option value="long">Long Hair</option>
         </select>
+        {(["X", "Y", "Z"] as const).map((axis, index) => (
+          <label key={axis} style={{ display: "grid", gap: 4, minWidth: 100, color: "#aab2bf", fontSize: 11 }}>
+            Offset {axis} (mm)
+            <input
+              aria-label={`Jewelry offset ${axis}`}
+              type="range"
+              min={-10}
+              max={10}
+              step={0.5}
+              value={offsetMm[index]}
+              onChange={(event) => {
+                const next = [...offsetMm] as [number, number, number];
+                next[index] = Number(event.target.value);
+                setOffsetMm(next);
+              }}
+              style={{ accentColor: "#f5c96b" }}
+            />
+          </label>
+        ))}
       </section>
     </main>
   );

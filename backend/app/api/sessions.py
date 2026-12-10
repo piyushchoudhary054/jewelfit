@@ -28,6 +28,7 @@ import trimesh
 router = APIRouter(prefix="/api/v1/sessions", tags=["sessions"])
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+GUIDED_VIEW_NAMES = ("front", "left_45", "right_45")
 MAX_UPLOAD_BYTES = 250 * 1024 * 1024
 
 
@@ -47,7 +48,9 @@ def create_session(payload: SessionCreate, db: Session = Depends(get_db)):
 @router.post("/upload", response_model=SessionUploadOut, status_code=201)
 def upload_session(
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(default=None),
+    files: list[UploadFile] | None = File(default=None),
+    view_names: list[str] | None = Form(default=None),
     consent: bool = Form(...),
     name: str | None = Form(default=None),
     db: Session = Depends(get_db),
@@ -58,41 +61,91 @@ def upload_session(
             detail="Explicit consent is required before uploading personal media.",
         )
 
-    original_name = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
-    extension = Path(original_name).suffix.lower()
-    if extension not in VIDEO_EXTENSIONS | IMAGE_EXTENSIONS:
+    if file is not None and files:
+        raise HTTPException(status_code=400, detail="Provide either `file` or `files`, not both.")
+    incoming_files = [file] if file is not None else (files or [])
+    if not incoming_files:
+        raise HTTPException(status_code=400, detail="Choose a photo, guided image sequence, or video.")
+    if len(incoming_files) not in {1, 3}:
+        raise HTTPException(status_code=400, detail="Guided capture requires exactly three images.")
+
+    original_names = [
+        (upload.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+        for upload in incoming_files
+    ]
+    extensions = [Path(filename).suffix.lower() for filename in original_names]
+    if any(extension not in VIDEO_EXTENSIONS | IMAGE_EXTENSIONS for extension in extensions):
         raise HTTPException(
             status_code=415,
             detail="Upload a supported video (MP4, MOV, AVI, MKV, WebM) or image (JPG, PNG, WebP).",
         )
+    is_guided_sequence = len(incoming_files) == 3
+    if is_guided_sequence and any(extension not in IMAGE_EXTENSIONS for extension in extensions):
+        raise HTTPException(status_code=415, detail="Guided capture accepts three still images only.")
+    selected_view_names = view_names or list(GUIDED_VIEW_NAMES)
+    if is_guided_sequence and (
+        len(selected_view_names) != 3
+        or set(selected_view_names) != set(GUIDED_VIEW_NAMES)
+        or len(set(selected_view_names)) != 3
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Guided view names must be front, left_45, and right_45.",
+        )
 
-    safe_name = re.sub(r"[^\w .()-]", "", (name or Path(original_name).stem)).strip(" .")
+    safe_name = re.sub(
+        r"[^\w .()-]",
+        "",
+        (name or Path(original_names[0]).stem),
+    ).strip(" .")
     session = ScanSession(
         name=(safe_name or "User Scan")[:120],
-        source_type="video" if extension in VIDEO_EXTENSIONS else "images",
+        source_type="video" if extensions[0] in VIDEO_EXTENSIONS else "images",
     )
     db.add(session)
     db.flush()
 
     sample_dir = settings.storage_dir / "samples" / session.id
     sample_dir.mkdir(parents=True, exist_ok=True)
-    upload_path = sample_dir / f"{uuid.uuid4().hex}{extension}"
+    saved_paths: list[Path] = []
     total_bytes = 0
     complete = False
     try:
-        with upload_path.open("wb") as saved_file:
-            while chunk := file.file.read(1024 * 1024):
-                total_bytes += len(chunk)
-                if total_bytes > MAX_UPLOAD_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="Uploaded media exceeds the 250 MB limit.",
-                    )
-                saved_file.write(chunk)
-        if total_bytes == 0:
+        for index, (upload, original_name, extension) in enumerate(
+            zip(incoming_files, original_names, extensions, strict=True)
+        ):
+            if is_guided_sequence:
+                target_name = selected_view_names[index]
+            else:
+                target_name = uuid.uuid4().hex
+            upload_path = sample_dir / f"{target_name}{extension}"
+            saved_paths.append(upload_path)
+            with upload_path.open("wb") as saved_file:
+                while chunk := upload.file.read(1024 * 1024):
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="Uploaded media exceeds the 250 MB limit.",
+                        )
+                    saved_file.write(chunk)
+        if total_bytes == 0 or any(path.stat().st_size == 0 for path in saved_paths):
             raise HTTPException(status_code=400, detail="Uploaded media is empty.")
 
-        session.input_path = str(upload_path.resolve())
+        if is_guided_sequence:
+            (sample_dir / "view_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "capture_mode": "guided_multi_view",
+                        "view_names": selected_view_names,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            session.input_path = str(sample_dir.resolve())
+        else:
+            session.input_path = str(saved_paths[0].resolve())
         job = ReconstructionJob(session_id=session.id)
         db.add(job)
         db.commit()
@@ -104,7 +157,8 @@ def upload_session(
         raise
     finally:
         if not complete:
-            upload_path.unlink(missing_ok=True)
+            for upload_path in saved_paths:
+                upload_path.unlink(missing_ok=True)
             if sample_dir.is_dir() and not any(sample_dir.iterdir()):
                 sample_dir.rmdir()
 
@@ -190,7 +244,15 @@ def update_session_anchors(
         overrides["left"] = payload.left
     if payload.right:
         overrides["right"] = payload.right
+    if payload.nose:
+        overrides["nose"] = payload.nose
+    if payload.neck:
+        overrides["neck"] = payload.neck
     updated = solve_ear_anchors(run_dir, manual_overrides=overrides)
     session.anchors_json_path = str(run_dir / "ear_anchors.json")
+    (run_dir / "anchors.json").write_text(
+        json.dumps(updated, indent=2),
+        encoding="utf-8",
+    )
     db.commit()
     return updated

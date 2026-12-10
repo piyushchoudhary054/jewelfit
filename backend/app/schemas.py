@@ -47,6 +47,19 @@ class SessionUploadOut(BaseModel):
     job: JobOut
 
 
+class AvatarOut(BaseModel):
+    session_id: str
+    name: str
+    status: str
+    created_at: dt.datetime
+    head_url: str
+    texture_url: str
+    landmarks_url: str
+    anchors_url: str
+    quality_report_url: str
+    appearance_url: str
+
+
 class AssetOut(BaseModel):
     id: str
     name: str
@@ -62,6 +75,8 @@ class AssetOut(BaseModel):
 class AnchorUpdateIn(BaseModel):
     left: dict | None = None
     right: dict | None = None
+    nose: dict | None = None
+    neck: dict | None = None
 
 
 class HairstyleUpdateIn(BaseModel):
