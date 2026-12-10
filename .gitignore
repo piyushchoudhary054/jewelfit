@@ -1,5 +1,6 @@
 # Python & Virtual Environments
 .venv/
+.venv-gnm/
 .venv-1/
 venv/
 __pycache__/

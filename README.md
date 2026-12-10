@@ -1,6 +1,6 @@
 # JewelFit — Local-First 3D Ear Reconstruction & Virtual Jewelry Try-On
 
-Complete scaffold and runnable implementation across Phases 0–5, engineered with guardrails for 6 GB VRAM GPUs (e.g., RTX 3050), Windows/Linux COLMAP detection, license-safe parametric ear templates (with optional FLAME support), and a Next.js 16 + Three.js `r187` virtual try-on studio.
+Complete scaffold and runnable implementation across Phases 0–5, engineered with guardrails for 6 GB VRAM GPUs (e.g., RTX 3050), Windows/Linux COLMAP detection, GNM Head reconstruction with a license-free parametric fallback (and optional FLAME support), and a Next.js 16 + Three.js `r187` virtual try-on studio.
 
 ## Quickstart (Local Machine)
 
@@ -47,4 +47,6 @@ Open `http://localhost:3000` to inspect the 3D ear scan, place or adjust ear lan
 ### Reconstruct a real face
 Choose a clear, front-facing photo or turntable video (up to 250 MB), or use **Start live camera** to capture a photo or record up to 60 seconds while turning your head. Camera access is requested only after clicking the button. Confirm local-processing consent and select **Upload & Reconstruct** to send the captured file to the local backend. The original media stays under `storage/samples/`; generated meshes and anchors are kept under `storage/runs/`. Uploaded samples are not served from the static storage route.
 
-For uncalibrated photos/videos, the backend fits the detailed head-and-ear proxy to MediaPipe's 3D face landmarks. On the first such reconstruction, it downloads the official 3.8 MB Face Landmarker model to `models/face_landmarker.task`; the model is reused locally afterward. MediaPipe does not identify anatomical ear points, so use the interactive landmark picker to fine-tune jewelry placement on a real ear.
+For uncalibrated photos/videos, the backend uses GNM Head when `models/gnm/gnm_head.npz` is present; otherwise it fits the detailed parametric head-and-ear proxy. The GNM adapter reads the neutral template and identity basis with NumPy, so the existing Python 3.11 FastAPI/MediaPipe environment remains unchanged. The official GNM v3.0 head model is about 53 MB and can be downloaded from [Google's GNM v3 model repository](https://huggingface.co/google/gnm-v3/resolve/main/v3_0/gnm_head.npz). The model is ignored by git and is not fetched automatically.
+
+The official `google-gnm` Python package itself requires Python 3.12 or newer (3.13 is supported), so use an isolated `.venv-gnm` for exploring its API rather than upgrading the main app environment (`py -3.13 -m venv .venv-gnm`). On the first face reconstruction, JewelFit downloads the official 3.8 MB Face Landmarker model to `models/face_landmarker.task`; it is reused locally afterward. MediaPipe does not identify anatomical ear points, so use the interactive landmark picker to fine-tune jewelry placement on a real ear.

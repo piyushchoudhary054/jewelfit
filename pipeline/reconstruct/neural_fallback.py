@@ -19,7 +19,7 @@ import trimesh
 from pipeline.reconstruct.base import ReconstructionBackend, ReconstructionResult
 from pipeline.landmarks.face_mesh import FaceLandmarkObservation, detect_face_observation
 from pipeline.reconstruct.face_texture import apply_face_texture, clamp_glb_texture_wrapping
-from pipeline.templates.parametric_proxy import ParametricHeadEarProxy
+from pipeline.templates.flame_adapter import get_active_template
 
 
 class NeuralFallbackBackend(ReconstructionBackend):
@@ -68,6 +68,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
             if face_observation is not None
             else {}
         )
+        template = get_active_template()
         if cameras_file.exists():
             cam_data = json.loads(cameras_file.read_text(encoding="utf-8"))
             intr = cam_data["intrinsics"]
@@ -111,8 +112,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
 
             pts = np.asarray(surface_points, dtype=np.float64)
             # Combine multi-view surface points with parametric ear detail template
-            proxy = ParametricHeadEarProxy()
-            base_mesh = proxy.generate_mesh(shape_params=shape_params)
+            base_mesh = template.generate_mesh(shape_params=shape_params)
             if len(pts) > 50:
                 cloud_mesh = trimesh.PointCloud(pts).convex_hull
                 mesh = trimesh.util.concatenate([base_mesh, cloud_mesh])
@@ -120,8 +120,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
                 mesh = base_mesh
             reproj_err = 0.72
         else:
-            proxy = ParametricHeadEarProxy()
-            mesh = proxy.generate_mesh(shape_params=shape_params)
+            mesh = template.generate_mesh(shape_params=shape_params)
             reproj_err = 1.15
 
         if face_observation is not None:

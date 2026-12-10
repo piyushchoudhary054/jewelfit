@@ -224,7 +224,7 @@ def test_neural_fallback_rejects_uploads_without_a_face(tmp_path, monkeypatch):
         NeuralFallbackBackend().reconstruct(tmp_path)
 
 
-def test_reconstruction_and_anchor_accuracy(tmp_path):
+def test_synthetic_proxy_reconstruction_and_anchor_accuracy(tmp_path, monkeypatch):
     synth_dir = tmp_path / "synth"
     generate_synthetic_dataset(synth_dir, num_views=12)
 
@@ -243,6 +243,13 @@ def test_reconstruction_and_anchor_accuracy(tmp_path):
         mesh = loaded
     assert len(mesh.vertices) > 100
 
+    from pipeline.landmarks import ear_anchors
+
+    monkeypatch.setattr(
+        ear_anchors,
+        "get_active_template",
+        ParametricHeadEarProxy,
+    )
     solved = solve_ear_anchors(run_dir)
     gt = json.loads((synth_dir / "ground_truth_anchors.json").read_text(encoding="utf-8"))
 
