@@ -259,6 +259,26 @@ def test_gnm_is_selected_as_the_primary_template():
 
 
 @pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
+def test_gnm_builds_male_and_female_studio_busts():
+    template = GnmTemplateAdapter()
+    head = template.generate_mesh()
+    male = template.generate_studio_bust("male", head_mesh=head)
+    female = template.generate_studio_bust("female", head_mesh=head)
+
+    assert {"studio_bust", "studio_shirt_collar"} <= set(male)
+    assert {"studio_bust", "studio_shirt_collar"} <= set(female)
+    assert male["studio_bust"].bounds[1, 0] > female["studio_bust"].bounds[1, 0]
+    assert np.allclose(
+        male["studio_bust"].visual.material.baseColorFactor[:3],
+        [30, 36, 52],
+    )
+    assert np.allclose(
+        female["studio_bust"].visual.material.baseColorFactor[:3],
+        [225, 216, 204],
+    )
+
+
+@pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
 def test_gnm_multiview_perspective_ba_and_nose_ear_anchors():
     import cv2
     from scipy.spatial.transform import Rotation

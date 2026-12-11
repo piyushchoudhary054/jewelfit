@@ -41,6 +41,9 @@ def default_appearance() -> dict:
         "interocular_to_face_width": None,
         "reference_image_size": None,
         "reference_image_name": None,
+        "body_template": "male",
+        "body_template_auto": "male",
+        "body_template_manual": False,
     }
 
 
@@ -176,6 +179,41 @@ def _sample_hair_and_length(
     return hair_rgb.astype(int).tolist(), hair_length
 
 
+def _detect_body_template(
+    pixels: NDArray[np.uint8],
+    landmarks: NDArray[np.float64],
+    skin_rgb: NDArray[np.uint8],
+    hair_rgb: list[int],
+    hair_length: str,
+) -> str:
+    """Classify presentation cues without training or claiming biological gender."""
+    height, width = pixels.shape[:2]
+    jaw_top = int(np.clip(float(landmarks[10, 1]) * height, 0, height - 1))
+    jaw_bottom = int(np.clip(float(landmarks[152, 1]) * height, jaw_top + 1, height))
+    face_left = int(np.clip(float(landmarks[234, 0]) * width, 0, width - 1))
+    face_right = int(np.clip(float(landmarks[454, 0]) * width, face_left + 1, width))
+    lower_face = pixels[jaw_top:jaw_bottom, face_left:face_right]
+    if lower_face.size == 0:
+        return "male"
+
+    skin_vec = np.asarray(skin_rgb, dtype=np.float32)
+    hair_vec = np.asarray(hair_rgb, dtype=np.float32)
+    lower = lower_face.astype(np.float32)
+    dark_hair = np.linalg.norm(lower - hair_vec, axis=2) < 48.0
+    skin_distance = np.linalg.norm(lower - skin_vec, axis=2)
+    beard_stubble = (
+        np.count_nonzero(dark_hair & (skin_distance > 25.0))
+        / max(np.count_nonzero(skin_distance > 25.0), 1)
+    )
+    skin_luma = float(skin_vec @ np.asarray([0.2126, 0.7152, 0.0722]))
+    hair_luma = float(hair_vec @ np.asarray([0.2126, 0.7152, 0.0722]))
+    short_crop = (
+        hair_length == "short"
+        and hair_luma < max(skin_luma * 0.72, 115.0)
+    )
+    return "male" if beard_stubble >= 0.18 or short_crop else "female"
+
+
 def _sample_forehead_hairline_mm(
     pixels: NDArray[np.uint8],
     landmarks: NDArray[np.float64],
@@ -302,6 +340,13 @@ def analyze_appearance(observation: FaceLandmarkObservation) -> dict:
     face_height_px = abs(float(landmarks[10, 1] - landmarks[152, 1])) * image_height
     skin_rgb = _sample_skin(pixels, landmarks, face_height_px)
     hair_rgb, hair_length = _sample_hair_and_length(pixels, landmarks, skin_rgb)
+    body_template_auto = _detect_body_template(
+        pixels,
+        landmarks,
+        skin_rgb,
+        hair_rgb,
+        hair_length,
+    )
     skin = skin_rgb.astype(int).tolist()
     head_pose, photo_projection = _photo_alignment(observation)
     interocular_px = float(
@@ -343,6 +388,9 @@ def analyze_appearance(observation: FaceLandmarkObservation) -> dict:
         "interocular_to_face_width": round(interocular_px / face_width_px, 6),
         "reference_image_size": {"width": image_width, "height": image_height},
         "reference_image_name": observation.image_path.name,
+        "body_template": body_template_auto,
+        "body_template_auto": body_template_auto,
+        "body_template_manual": False,
     }
 
 

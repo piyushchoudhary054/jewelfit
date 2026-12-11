@@ -26,6 +26,8 @@ DEFAULT_ASSETS = (
     ("Gold Nath Ring", "nose_ring", "gold_nath_ring.glb", 12.0, "nose_septum", None),
     ("Gold Cuban Chain", "necklace", "gold_cuban_chain.glb", 96.0, "neck_chain_curve", None),
     ("Pendant Necklace", "necklace", "pendant_necklace.glb", 96.0, "neck_chain_curve", None),
+    ("Gold Rope Chain", "necklace", "gold_rope_chain.glb", 96.0, "neck_chain_curve", None),
+    ("Diamond Pendant Chain", "necklace", "diamond_pendant_chain.glb", 96.0, "neck_chain_curve", None),
 )
 
 
@@ -44,6 +46,8 @@ def ensure_default_assets(db: Session) -> None:
                 "gold_nath_ring.glb",
                 "gold_cuban_chain.glb",
                 "pendant_necklace.glb",
+                "gold_rope_chain.glb",
+                "diamond_pendant_chain.glb",
             }:
                 generate_procedural_jewelry_asset(filename, asset_path)
             else:

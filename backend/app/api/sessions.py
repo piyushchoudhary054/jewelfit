@@ -336,6 +336,7 @@ def render_tryon(
     result = generate_photorealistic_tryon(
         session_id=session.id,
         jewelry_id=asset.id,
+        jewelry_name=asset.name,
         slot=payload.slot,
         metal_finish=payload.metal_finish,
         size_scale=payload.size_scale,
@@ -343,6 +344,7 @@ def render_tryon(
         glb_path=Path(asset.glb_path),
         run_dir=run_dir,
         cloud_consent=payload.cloud_consent,
+        body_template=payload.body_template,
         gemini_api_key=settings.gemini_api_key,
         gemini_image_model=settings.gemini_image_model,
         mask_center_uv=payload.mask_center_uv,

@@ -159,6 +159,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
                 "face_landmarks_xyz": face_observation.points_xyz,
                 "face_type": appearance["face_type"],
                 "face_ratios": appearance["face_ratios"],
+                "body_template": appearance.get("body_template", "male"),
                 "normalized_landmarks_views": [item.normalized_xyz for item in fit_observations],
                 "image_sizes_views": image_sizes,
                 "view_names_views": [item.view_name for item in fit_observations],
@@ -269,6 +270,17 @@ class NeuralFallbackBackend(ReconstructionBackend):
         if has_gnm_eyes:
             for eye_name, eye_mesh in generate_eye_meshes().items():
                 scene.add_geometry(eye_mesh, node_name=eye_name, geom_name=eye_name)
+        generate_studio_bust = getattr(template, "generate_studio_bust", None)
+        if callable(generate_studio_bust):
+            for bust_name, bust_mesh in generate_studio_bust(
+                body_template=appearance.get("body_template", "male"),
+                head_mesh=mesh,
+            ).items():
+                scene.add_geometry(
+                    bust_mesh,
+                    node_name=bust_name,
+                    geom_name=bust_name,
+                )
         raw_hair_rgb = list(appearance.get("hair_color_rgb") or [22, 20, 20])
         # Anchor natural dark/black hair to #161414 so highlight washout never makes black hair look pale grey
         hair_rgb = [22, 20, 20] if max(raw_hair_rgb) <= 50 and (max(raw_hair_rgb) - min(raw_hair_rgb)) <= 12 else raw_hair_rgb

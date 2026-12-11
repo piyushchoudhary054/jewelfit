@@ -90,6 +90,7 @@ class TryOnRenderIn(BaseModel):
     metal_finish: str = Field(default="yellow_gold", min_length=1)
     size_scale: float = Field(default=1.0, ge=0.55, le=1.85)
     cloud_consent: bool = False
+    body_template: str = Field(default="male", pattern="^(male|female)$")
     mask_center_uv: tuple[float, float] | None = None
 
 
@@ -99,6 +100,9 @@ class TryOnRenderOut(BaseModel):
     image_url: str | None
     fallback: bool
     fallback_reason: str | None
+    studio_before_url: str | None = None
+    studio_after_url: str | None = None
+    body_template: str | None = None
     mask_url: str | None = None
     jewel_ref_url: str | None = None
     head_pose: dict | None = None

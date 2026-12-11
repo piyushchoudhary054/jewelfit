@@ -74,6 +74,9 @@ def test_appearance_detects_face_shape_skin_tone_and_long_hair(tmp_path):
     assert 0 < profile["interocular_to_face_width"] < 1
     assert profile["face_width_norm"] == pytest.approx(0.5)
     assert profile["visible_ear"] == "both"
+    assert profile["body_template"] == "female"
+    assert profile["body_template_auto"] == "female"
+    assert profile["body_template_manual"] is False
     assert profile["photo_anchors_2d"]["left"]["lobe"][1] > profile["photo_anchors_2d"]["left"]["helix"][1]
     assert profile["photo_anchors_2d"]["right"]["lobe"][1] > profile["photo_anchors_2d"]["right"]["helix"][1]
     assert set(profile["head_pose"]) == {"yaw_deg", "pitch_deg", "roll_deg"}

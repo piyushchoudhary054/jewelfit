@@ -904,6 +904,103 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
         mesh.metadata["gnm_view_cameras"] = self._last_view_cameras
         return mesh
 
+    def generate_studio_bust(
+        self,
+        body_template: str = "male",
+        head_mesh: trimesh.Trimesh | None = None,
+    ) -> dict[str, trimesh.Trimesh]:
+        """Create a standardized head-to-chest bust around the personalized GNM head."""
+        body = "female" if body_template == "female" else "male"
+        if head_mesh is None:
+            head_mesh = self.generate_mesh()
+        bounds = np.asarray(head_mesh.bounds, dtype=np.float64)
+        top_y = float(bounds[0, 1] + 10.0)
+        if body == "male":
+            widths = (72.0, 104.0, 132.0, 118.0, 108.0)
+            depths = (42.0, 54.0, 58.0, 54.0, 50.0)
+            outfit_rgb = (30, 36, 52)
+        else:
+            widths = (66.0, 92.0, 116.0, 104.0, 96.0)
+            depths = (39.0, 48.0, 52.0, 49.0, 46.0)
+            outfit_rgb = (225, 216, 204)
+        y_values = (top_y, top_y - 28.0, top_y - 72.0, top_y - 122.0, top_y - 174.0)
+        segment_count = 48
+        ring_vertices: list[NDArray[np.float64]] = []
+        for y, width, depth in zip(y_values, widths, depths, strict=True):
+            angles = np.linspace(0.0, 2.0 * np.pi, segment_count, endpoint=False)
+            ring_vertices.append(
+                np.column_stack(
+                    (
+                        width * np.cos(angles),
+                        np.full(segment_count, y, dtype=np.float64),
+                        depth * np.sin(angles),
+                    )
+                )
+            )
+        vertices = np.vstack(ring_vertices)
+        quads: list[NDArray[np.int64]] = []
+        for ring in range(len(ring_vertices) - 1):
+            first = ring * segment_count
+            second = (ring + 1) * segment_count
+            for segment in range(segment_count):
+                next_segment = (segment + 1) % segment_count
+                quads.append(
+                    np.asarray(
+                        [
+                            first + segment,
+                            first + next_segment,
+                            second + next_segment,
+                            second + segment,
+                        ],
+                        dtype=np.int64,
+                    )
+                )
+        quad_array = np.asarray(quads, dtype=np.int64)
+        triangular_faces = np.vstack(
+            (
+                quad_array[:, [0, 1, 2]],
+                quad_array[:, [0, 2, 3]],
+            )
+        )
+        bust = trimesh.Trimesh(
+            vertices=vertices,
+            faces=triangular_faces,
+            process=False,
+        )
+        bust.fix_normals()
+        bust.visual = trimesh.visual.TextureVisuals(
+            material=trimesh.visual.material.PBRMaterial(
+                name="studio_bust",
+                baseColorFactor=[*outfit_rgb, 255],
+                metallicFactor=0.0,
+                roughnessFactor=0.82,
+            )
+        )
+
+        collar = trimesh.creation.torus(
+            major_radius=55.0,
+            minor_radius=5.5,
+            major_sections=48,
+            minor_sections=8,
+        )
+        collar.apply_transform(
+            trimesh.transformations.rotation_matrix(np.pi * 0.5, [1.0, 0.0, 0.0])
+        )
+        collar.apply_scale([1.0, 0.72, 1.0])
+        collar.apply_translation([0.0, top_y + 2.0, 0.0])
+        collar.visual = trimesh.visual.TextureVisuals(
+            material=trimesh.visual.material.PBRMaterial(
+                name="studio_shirt_collar",
+                baseColorFactor=[*outfit_rgb, 255],
+                metallicFactor=0.0,
+                roughnessFactor=0.76,
+            )
+        )
+        return {
+            "studio_bust": bust,
+            "studio_shirt_collar": collar,
+        }
+
     def generate_eye_meshes(self) -> dict[str, trimesh.Trimesh]:
         if self._last_transform is None:
             self.generate_mesh()

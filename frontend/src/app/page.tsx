@@ -51,7 +51,7 @@ const GUIDED_VIEW_YAW: Record<GuidedView, number> = {
   neck_upper_chest: 0,
 };
 
-type StudioMode = "on_me" | "before_after" | "3d_fit";
+type StudioMode = "after" | "before_after" | "3d_fit";
 
 function tryOnSlotForTarget(
   target: AttachmentTarget,
@@ -90,6 +90,7 @@ export default function StudioPage() {
   const recordingChunksRef = useRef<Blob[]>([]);
   const recordingStartedAtRef = useRef<number | null>(null);
   const jewelryCarouselRef = useRef<HTMLDivElement | null>(null);
+  const comparisonStageRef = useRef<HTMLDivElement | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [headGlbUrl, setHeadGlbUrl] = useState<string | null>(null);
   const [anchors, setAnchors] = useState<EarAnchorsResponse | null>(null);
@@ -115,9 +116,14 @@ export default function StudioPage() {
   const [activeGuidedView, setActiveGuidedView] = useState<GuidedView>("front");
   const [consent, setConsent] = useState(false);
   const [cloudConsent, setCloudConsent] = useState(false);
-  const [studioMode, setStudioMode] = useState<StudioMode>("on_me");
+  const [studioMode, setStudioMode] = useState<StudioMode>("before_after");
   const [tryOnImageUrl, setTryOnImageUrl] = useState<string | null>(null);
+  const [studioBeforeUrl, setStudioBeforeUrl] = useState<string | null>(null);
   const [tryOnStatus, setTryOnStatus] = useState("");
+  const [bodyTemplate, setBodyTemplate] = useState<"male" | "female">("male");
+  const [jewelryFilter, setJewelryFilter] = useState<"all" | "male" | "female">("all");
+  const [comparisonPosition, setComparisonPosition] = useState(50);
+  const [comparisonDragging, setComparisonDragging] = useState(false);
   const [maskCenterUv, setMaskCenterUv] = useState<[number, number] | null>(null);
   const [placementDragging, setPlacementDragging] = useState(false);
   const [jobStatus, setJobStatus] = useState("");
@@ -315,20 +321,41 @@ export default function StudioPage() {
     setAnchors(null);
     setAppearance(null);
     setTryOnImageUrl(null);
+    setStudioBeforeUrl(null);
     setTryOnStatus("");
     setMaskCenterUv(null);
-    setStudioMode("on_me");
+    setStudioMode("before_after");
     setPickLandmarkMode(false);
   };
 
   const applyAppearanceProfile = (profile: AppearanceProfile) => {
     setAppearance(profile);
+    setBodyTemplate(profile.body_template ?? "male");
     if (profile.visible_ear === "left" || profile.visible_ear === "right") {
       setEarSide(profile.visible_ear);
       setCameraPreset(profile.visible_ear === "left" ? "left_ear" : "right_ear");
     } else {
       setCameraPreset("three_quarter");
     }
+  };
+
+  const handleBodyTemplateChange = (value: "male" | "female") => {
+    setBodyTemplate(value);
+    setJewelryFilter(value);
+    setAppearance((current) =>
+      current
+        ? {
+            ...current,
+            body_template: value,
+            body_template_manual: true,
+          }
+        : current,
+    );
+    setTryOnImageUrl(null);
+    setStudioBeforeUrl(null);
+    setTryOnStatus(
+      `${value === "male" ? "Male" : "Female"} body template selected. Render to update the studio portrait.`,
+    );
   };
 
   const selectEar = (side: "left" | "right") => {
@@ -668,6 +695,14 @@ export default function StudioPage() {
     ]);
   };
 
+  const handleComparisonMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!comparisonDragging) return;
+    const rect = comparisonStageRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    const next = ((event.clientX - rect.left) / rect.width) * 100;
+    setComparisonPosition(Math.min(95, Math.max(5, next)));
+  };
+
   const handleRenderTryOn = async () => {
     if (!sessionId || !selectedAsset) {
       setTryOnStatus("Upload/reconstruct a photo and select jewellery first.");
@@ -683,10 +718,12 @@ export default function StudioPage() {
         metal_finish: metalFinish,
         size_scale: jewelrySize,
         cloud_consent: cloudConsent,
+        body_template: bodyTemplate,
         mask_center_uv: maskCenterUv,
       });
-      if (result.fallback || !result.image_url) {
+      if (!result.image_url) {
         setTryOnImageUrl(null);
+        setStudioBeforeUrl(null);
         setTryOnStatus(
           result.fallback_reason
             ? `${result.fallback_reason} Local 3D Fit View remains available.`
@@ -696,14 +733,22 @@ export default function StudioPage() {
         return;
       }
       setTryOnImageUrl(new URL(result.image_url, API_BASE).toString());
-      setStudioMode("on_me");
+      setStudioBeforeUrl(
+        result.studio_before_url
+          ? new URL(result.studio_before_url, API_BASE).toString()
+          : null,
+      );
+      setStudioMode("before_after");
       setTryOnStatus(
-        result.cache_hit
-          ? "Loaded cached photorealistic try-on."
-          : "Photorealistic try-on generated.",
+        result.status === "offline"
+          ? "Local studio portrait generated. Cloud Gemini unavailable."
+          : result.cache_hit
+            ? "Loaded cached photorealistic try-on."
+            : "Photorealistic try-on generated.",
       );
     } catch (error) {
       setTryOnImageUrl(null);
+      setStudioBeforeUrl(null);
       setTryOnStatus(
         error instanceof Error
           ? `${error.message} Local 3D Fit View remains available.`
@@ -724,9 +769,25 @@ export default function StudioPage() {
       "Diamond Nose Pin",
       "Gold Nath Ring",
       "Gold Cuban Chain",
+      "Gold Rope Chain",
+      "Diamond Pendant Chain",
       "Pendant Necklace",
     ];
     return order.indexOf(a.name) - order.indexOf(b.name);
+  }).filter((asset) => {
+    if (jewelryFilter === "all") return true;
+    if (jewelryFilter === "male") {
+      return !["Royal Jhumka", "Diamond Pendant Chain", "Pendant Necklace"].includes(asset.name);
+    }
+    return [
+      "Royal Jhumka",
+      "Classic Huggie Hoop",
+      "Solitaire Halo Stud",
+      "Sculpted Helix Cuff",
+      "Diamond Nose Pin",
+      "Diamond Pendant Chain",
+      "Pendant Necklace",
+    ].includes(asset.name);
   });
   const jewelryGlbUrl = selectedAsset
     ? new URL(selectedAsset.glb_url, `${API_BASE}/`).toString()
@@ -750,7 +811,7 @@ export default function StudioPage() {
         position: "fixed",
         inset: 16,
         zIndex: 1000,
-        background: "#11141a",
+        background: "#F4F1EC",
         padding: 12,
         border: "1px solid #454b56",
         borderRadius: 16,
@@ -758,23 +819,26 @@ export default function StudioPage() {
         flexDirection: "column",
       }
     : {
-        position: "relative",
-        width: "100%",
-        height: "100%",
-      minHeight: 0,
-      overflow: "hidden",
+        position: "absolute",
+        right: 16,
+        bottom: 16,
+        zIndex: 7,
+        width: 210,
+        height: 240,
+        minHeight: 0,
+        overflow: "hidden",
         boxSizing: "border-box",
-        background: "rgba(17, 20, 26, 0.94)",
-        padding: 10,
+        background: "#F4F1EC",
+        padding: 8,
         border: "1px solid rgba(255,255,255,.2)",
         borderRadius: 14,
         boxShadow: "0 12px 36px rgba(0,0,0,.4)",
       };
 
   return (
-    <main style={{ maxWidth: 1440, margin: "0 auto", padding: "24px clamp(14px, 3vw, 36px)", color: "#f1f5f9" }}>
-      <header style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 18, padding: "12px 14px", border: "1px solid #2d323d", borderRadius: 16, background: "#151820" }}>
-        <div>
+    <main style={{ maxWidth: 1440, margin: "0 auto", padding: "24px clamp(14px, 3vw, 36px)", color: "#1b1b1b", background: "#F4F1EC", minHeight: "100vh" }}>
+      <header style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 18, padding: "12px 14px", border: "1px solid #2d323d", borderRadius: 16, background: "#151820", position: "relative" }}>
+        <div style={{ position: "absolute", left: "50%", transform: "translateX(-50%)", textAlign: "center", pointerEvents: "none" }}>
           <h1 style={{ margin: 0, fontSize: 22 }}>JewelFit</h1>
           <p style={{ margin: "4px 0 0", color: "#c5a35b", fontSize: 12, letterSpacing: ".08em" }}>
             Try • Explore • Choose
@@ -808,7 +872,7 @@ export default function StudioPage() {
             Upload Photo
           </button>
           <button type="button" onClick={() => cameraActive ? stopCamera() : void startCamera()} disabled={loading || recording} style={controlButton}>
-            {cameraActive ? "Stop Camera" : "Live Camera"}
+            {cameraActive ? "Stop Camera" : "Capture Photo"}
           </button>
           <button type="button" onClick={handleRunDemo} disabled={loading} style={{ ...controlButton, padding: "8px 10px", color: "#cbd5e1" }}>
             {loading ? "Working…" : "Demo"}
@@ -855,6 +919,24 @@ export default function StudioPage() {
               </button>
             ))}
           </span>
+          <span aria-label="Body template" style={{ display: "flex", gap: 4 }}>
+            {(["male", "female"] as const).map((template) => (
+              <button
+                key={template}
+                type="button"
+                aria-pressed={bodyTemplate === template}
+                onClick={() => handleBodyTemplateChange(template)}
+                style={{
+                  ...controlButton,
+                  padding: "8px 10px",
+                  borderColor: bodyTemplate === template ? "#f5c96b" : "#343943",
+                  textTransform: "capitalize",
+                }}
+              >
+                {template}
+              </button>
+            ))}
+          </span>
         </div>
       </header>
 
@@ -862,7 +944,8 @@ export default function StudioPage() {
         aria-label="Side-by-side photo and 3D try-on studio"
         style={{
           display: "grid",
-          gridTemplateColumns: "minmax(280px, 0.72fr) minmax(0, 1.28fr)",
+          gridTemplateColumns: "minmax(0, 1fr)",
+          position: "relative",
           gap: 12,
           height: "min(72vh, 760px)",
           minHeight: 500,
@@ -870,6 +953,10 @@ export default function StudioPage() {
         }}
       >
         <div
+          ref={comparisonStageRef}
+          onPointerMove={handleComparisonMove}
+          onPointerUp={() => setComparisonDragging(false)}
+          onPointerCancel={() => setComparisonDragging(false)}
           style={{
             position: "relative",
             width: "100%",
@@ -878,14 +965,14 @@ export default function StudioPage() {
             overflow: "hidden",
             borderRadius: 16,
             border: "1px solid #2d323d",
-            background: "radial-gradient(ellipse at 50% 42%, #262932 0%, #11141a 72%)",
+            background: "#F4F1EC",
           }}
         >
           <div style={{ position: "absolute", left: 14, right: 14, top: 14, zIndex: 4, display: "flex", gap: 6 }}>
             {([
-              ["on_me", "On Me"],
+              ["after", "After · Wearing Jewellery"],
               ["before_after", "Before & After"],
-              ["3d_fit", "3D Fit View"],
+              ["3d_fit", "3D Model"],
             ] as const).map(([mode, label]) => (
               <button
                 key={mode}
@@ -946,10 +1033,10 @@ export default function StudioPage() {
                   transform: "scaleX(-1)",
                 }}
               />
-              {photoUrl && studioMode === "on_me" && (
+              {photoUrl && studioMode === "after" && (
                 <img
                   ref={photoImageRef}
-                  src={tryOnImageUrl ?? photoUrl}
+                  src={tryOnImageUrl ?? studioBeforeUrl ?? photoUrl}
                   alt="Photorealistic on-me jewellery try-on"
                   hidden={cameraActive}
                   onPointerDown={(event) => {
@@ -975,9 +1062,39 @@ export default function StudioPage() {
               )}
               {photoUrl && studioMode === "before_after" && (
                 <>
+                  <span style={{
+                    position: "absolute",
+                    left: 18,
+                    top: 58,
+                    zIndex: 5,
+                    padding: "7px 12px",
+                    borderRadius: 999,
+                    background: "rgba(255,255,255,.92)",
+                    color: "#1b1b1b",
+                    fontSize: 12,
+                    fontWeight: 800,
+                    boxShadow: "0 4px 14px rgba(0,0,0,.12)",
+                  }}>
+                    Before
+                  </span>
+                  <span style={{
+                    position: "absolute",
+                    right: 18,
+                    top: 58,
+                    zIndex: 5,
+                    padding: "7px 12px",
+                    borderRadius: 999,
+                    background: "#f5c96b",
+                    color: "#171717",
+                    fontSize: 12,
+                    fontWeight: 800,
+                    boxShadow: "0 4px 14px rgba(0,0,0,.12)",
+                  }}>
+                    After
+                  </span>
                   <img
                     ref={photoImageRef}
-                    src={photoUrl}
+                    src={studioBeforeUrl ?? photoUrl}
                     alt="Original customer photo"
                     onPointerDown={(event) => {
                       event.currentTarget.setPointerCapture(event.pointerId);
@@ -1001,12 +1118,49 @@ export default function StudioPage() {
                         width: "100%",
                         height: "100%",
                         objectFit: "contain",
-                        clipPath: "inset(0 0 0 50%)",
+                        clipPath: `inset(0 0 0 ${comparisonPosition}%)`,
                         pointerEvents: "none",
                       }}
                     />
                   )}
-                  <div style={{ position: "absolute", left: "50%", top: 0, bottom: 0, width: 2, background: "#f5c96b", zIndex: 3 }} />
+                  <div
+                    onPointerDown={(event) => {
+                      event.currentTarget.setPointerCapture(event.pointerId);
+                      setComparisonDragging(true);
+                    }}
+                    style={{
+                      position: "absolute",
+                      left: `${comparisonPosition}%`,
+                      top: 0,
+                      bottom: 0,
+                      width: 2,
+                      background: "#ffffff",
+                      zIndex: 6,
+                      cursor: "ew-resize",
+                      touchAction: "none",
+                    }}
+                  >
+                    <span style={{
+                      position: "absolute",
+                      left: "50%",
+                      top: "50%",
+                      width: 38,
+                      height: 38,
+                      borderRadius: "50%",
+                      background: "#ffffff",
+                      border: "2px solid #f5c96b",
+                      boxShadow: "0 4px 16px rgba(0,0,0,.25)",
+                      transform: "translate(-50%, -50%)",
+                      display: "grid",
+                      placeItems: "center",
+                      color: "#1b1b1b",
+                      fontWeight: 800,
+                      fontSize: 13,
+                      pointerEvents: "none",
+                    }}>
+                      &lt;&gt;
+                    </span>
+                  </div>
                 </>
               )}
               {maskCenterUv && (
@@ -1105,41 +1259,39 @@ export default function StudioPage() {
             <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "2px 2px 8px" }}>
               <strong style={{ fontSize: 13 }}>3D Model</strong>
               <div style={{ display: "flex", gap: 6 }}>
-                <select
-                  aria-label="Ear annotation target"
-                  value={earAnnotationTarget}
-                  onChange={(event) =>
-                    setEarAnnotationTarget(event.target.value as EarAnnotationTarget)
-                  }
-                  style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}
-                >
-                  <option value="lobe_tip">Ear lobe</option>
-                  <option value="tragus">Tragus</option>
-                  <option value="ear_attachment">Ear attachment / piercing</option>
-                  <option value="helix_apex">Helix apex</option>
-                  <option value="helix_reference">Helix reference</option>
-                </select>
-                <button type="button" onClick={() => setPickLandmarkMode((value) => !value)} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
-                  {pickLandmarkMode ? "Cancel 3D pick" : "Mark 3D ear point"}
-                </button>
-                <button type="button" onClick={() => void handleDeleteEarAnnotation()} disabled={!sessionId} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
-                  Delete point
-                </button>
-                <button type="button" onClick={() => setShowWireframe((value) => !value)} aria-pressed={showWireframe} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
-                  Wireframe
-                </button>
-                <button type="button" onClick={() => setShowLandmarks((value) => !value)} aria-pressed={showLandmarks} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
-                  Landmarks
-                </button>
-                <button type="button" onClick={() => setShowAnchors((value) => !value)} aria-pressed={showAnchors} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
-                  Anchors
-                </button>
-                <button type="button" onClick={() => setShowJewelry((value) => !value)} aria-pressed={showJewelry} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
-                  {showJewelry ? "Before" : "After"}
-                </button>
-                <button type="button" onClick={() => setCameraPreset("front")} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>Front</button>
-                <button type="button" onClick={() => setCameraPreset("left_profile")} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>Left profile</button>
-                <button type="button" onClick={() => setCameraPreset("right_profile")} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>Right profile</button>
+                {modelExpanded && (
+                  <>
+                    <select
+                      aria-label="Ear annotation target"
+                      value={earAnnotationTarget}
+                      onChange={(event) =>
+                        setEarAnnotationTarget(event.target.value as EarAnnotationTarget)
+                      }
+                      style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}
+                    >
+                      <option value="lobe_tip">Ear lobe</option>
+                      <option value="tragus">Tragus</option>
+                      <option value="ear_attachment">Ear attachment / piercing</option>
+                      <option value="helix_apex">Helix apex</option>
+                      <option value="helix_reference">Helix reference</option>
+                    </select>
+                    <button type="button" onClick={() => setPickLandmarkMode((value) => !value)} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
+                      {pickLandmarkMode ? "Cancel 3D pick" : "Mark 3D ear point"}
+                    </button>
+                    <button type="button" onClick={() => void handleDeleteEarAnnotation()} disabled={!sessionId} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
+                      Delete point
+                    </button>
+                    <button type="button" onClick={() => setShowWireframe((value) => !value)} aria-pressed={showWireframe} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>Wireframe</button>
+                    <button type="button" onClick={() => setShowLandmarks((value) => !value)} aria-pressed={showLandmarks} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>Landmarks</button>
+                    <button type="button" onClick={() => setShowAnchors((value) => !value)} aria-pressed={showAnchors} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>Anchors</button>
+                    <button type="button" onClick={() => setShowJewelry((value) => !value)} aria-pressed={showJewelry} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
+                      {showJewelry ? "Before" : "After"}
+                    </button>
+                    <button type="button" onClick={() => setCameraPreset("front")} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>Front</button>
+                    <button type="button" onClick={() => setCameraPreset("left_profile")} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>Left profile</button>
+                    <button type="button" onClick={() => setCameraPreset("right_profile")} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>Right profile</button>
+                  </>
+                )}
                 <button type="button" onClick={() => setModelExpanded((value) => !value)} aria-label={modelExpanded ? "Exit fullscreen 3D model" : "Expand 3D model"} style={{ ...controlButton, padding: "5px 9px" }}>
                   {modelExpanded ? "×" : "⛶"}
                 </button>
@@ -1229,6 +1381,19 @@ export default function StudioPage() {
           {jewelryAssets.length === 0 && <span style={{ color: "#9aa4b2", fontSize: 13 }}>Loading jewelry designs…</span>}
         </div>
         <button type="button" aria-label="Next jewelry designs" onClick={() => scrollCarousel(1)} style={{ ...controlButton, padding: "9px 12px", fontSize: 18 }}>›</button>
+        <label style={{ display: "grid", gap: 4, minWidth: 104, color: "#cbd5e1", fontSize: 10 }}>
+          Jewellery filter
+          <select
+            aria-label="Jewellery recommendation filter"
+            value={jewelryFilter}
+            onChange={(event) => setJewelryFilter(event.target.value as "all" | "male" | "female")}
+            style={{ ...controlButton, padding: "7px 8px" }}
+          >
+            <option value="all">All Jewellery</option>
+            <option value="male">Male Recommended</option>
+            <option value="female">Female Recommended</option>
+          </select>
+        </label>
         <label style={{ display: "grid", gap: 4, minWidth: 110, color: "#cbd5e1", fontSize: 10 }}>
           Size
           <input

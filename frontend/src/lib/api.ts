@@ -101,15 +101,19 @@ export interface TryOnRenderRequest {
   metal_finish: string;
   size_scale: number;
   cloud_consent: boolean;
+  body_template: "male" | "female";
   mask_center_uv?: [number, number] | null;
 }
 
 export interface TryOnRenderResponse {
-  status: "cached" | "generated" | "fallback";
+  status: "cached" | "generated" | "fallback" | "offline";
   cache_hit: boolean;
   image_url: string | null;
   fallback: boolean;
   fallback_reason: string | null;
+  studio_before_url?: string | null;
+  studio_after_url?: string | null;
+  body_template?: "male" | "female" | null;
   mask_url?: string | null;
   jewel_ref_url?: string | null;
   head_pose?: Record<string, number> | null;
@@ -142,6 +146,9 @@ export interface AppearanceProfile {
   face_width_norm?: number | null;
   reference_image_size?: { width: number; height: number } | null;
   reference_image_name: string | null;
+  body_template: "male" | "female";
+  body_template_auto: "male" | "female";
+  body_template_manual: boolean;
 }
 
 async function responseError(response: Response): Promise<Error> {

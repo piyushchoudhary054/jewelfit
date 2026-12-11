@@ -88,6 +88,10 @@ def generate_procedural_jewelry_asset(name: str, output_path: Path) -> Path:
         _add_necklace(scene, pendant=False)
     elif name == "pendant_necklace.glb":
         _add_necklace(scene, pendant=True)
+    elif name == "gold_rope_chain.glb":
+        _add_necklace(scene, pendant=False)
+    elif name == "diamond_pendant_chain.glb":
+        _add_necklace(scene, pendant=True)
     else:
         raise ValueError(f"Unknown procedural jewelry asset: {name}")
 

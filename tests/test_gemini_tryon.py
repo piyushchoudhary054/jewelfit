@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -9,10 +8,10 @@ import pytest
 
 from backend.app.config import settings
 from backend.app.services.gemini_tryon import (
-    _generate_with_gemini,
+    _generate_studio_after_with_gemini,
     detect_image_model,
     generate_photorealistic_tryon,
-    tryon_cache_path,
+    studio_after_path,
 )
 from pipeline.landmarks.tryon_masker import build_tryon_mask
 
@@ -82,9 +81,15 @@ def test_model_detection_uses_supported_generate_content_models():
     assert detect_image_model(Client()) == "models/gemini-image-flash-lite"
 
 
-def test_cache_hit_precedes_api_and_missing_key_falls_back(tmp_path, monkeypatch):
+def test_studio_cache_hit_precedes_api(tmp_path, monkeypatch):
     run_dir = tmp_path / "run"
-    cache = tryon_cache_path(run_dir, "asset", "ear", "yellow_gold", 1.0)
+    cache = studio_after_path(
+        run_dir,
+        "Gold Cuban Chain",
+        "male",
+        "yellow_gold",
+        1.0,
+    )
     cache.parent.mkdir(parents=True)
     Image.new("RGB", (64, 64), (120, 100, 80)).save(cache)
     monkeypatch.setattr(settings, "gemini_api_key", None)
@@ -92,36 +97,23 @@ def test_cache_hit_precedes_api_and_missing_key_falls_back(tmp_path, monkeypatch
     cached = generate_photorealistic_tryon(
         session_id="session",
         jewelry_id="asset",
-        slot="ear",
+        jewelry_name="Gold Cuban Chain",
+        slot="neck_chain",
         metal_finish="yellow_gold",
         size_scale=1.0,
         source_image_path=tmp_path / "missing.png",
         glb_path=tmp_path / "missing.glb",
         run_dir=run_dir,
         cloud_consent=True,
+        body_template="male",
         gemini_api_key=None,
     )
     assert cached["cache_hit"] is True
     assert cached["status"] == "cached"
-
-    fallback = generate_photorealistic_tryon(
-        session_id="session",
-        jewelry_id="asset-2",
-        slot="ear",
-        metal_finish="yellow_gold",
-        size_scale=1.0,
-        source_image_path=tmp_path / "missing.png",
-        glb_path=tmp_path / "missing.glb",
-        run_dir=run_dir,
-        cloud_consent=True,
-        gemini_api_key=None,
-    )
-    assert fallback["fallback"] is True
-    assert fallback["image_url"] is None
-    assert "GEMINI_API_KEY" in fallback["fallback_reason"]
+    assert cached["body_template"] == "male"
 
 
-def test_mocked_gemini_output_dimensions_match_original(tmp_path, monkeypatch):
+def test_offline_studio_fallback_returns_images(tmp_path, monkeypatch):
     source = tmp_path / "source.png"
     mask = tmp_path / "mask.png"
     reference = tmp_path / "reference.png"
@@ -129,6 +121,10 @@ def test_mocked_gemini_output_dimensions_match_original(tmp_path, monkeypatch):
     Image.new("L", (320, 180), 128).save(mask)
     Image.new("RGBA", (512, 512), (245, 198, 96, 255)).save(reference)
 
+    monkeypatch.setattr(
+        "backend.app.services.gemini_tryon.build_offline_studio_before",
+        lambda *_args: Image.new("RGB", (320, 180), (244, 241, 236)),
+    )
     monkeypatch.setattr(
         "backend.app.services.gemini_tryon.prepare_tryon_inputs",
         lambda **_kwargs: {
@@ -139,32 +135,86 @@ def test_mocked_gemini_output_dimensions_match_original(tmp_path, monkeypatch):
         },
     )
     monkeypatch.setattr(
-        "backend.app.services.gemini_tryon._generate_with_gemini",
-        lambda **_kwargs: Image.new("RGB", (128, 128), (80, 60, 40)),
+        "backend.app.services.gemini_tryon.build_offline_studio_after",
+        lambda *_args: Image.new("RGB", (320, 180), (244, 241, 236)),
     )
 
     result = generate_photorealistic_tryon(
         session_id="session",
         jewelry_id="asset",
-        slot="ear",
+        jewelry_name="Gold Cuban Chain",
+        slot="neck_chain",
+        metal_finish="yellow_gold",
+        size_scale=1.0,
+        source_image_path=source,
+        glb_path=tmp_path / "asset.glb",
+        run_dir=tmp_path / "run",
+        cloud_consent=False,
+        body_template="male",
+        gemini_api_key=None,
+    )
+    assert result["status"] == "offline"
+    assert result["fallback"] is True
+    assert result["image_url"] is not None
+    assert (tmp_path / "run" / "studio_before.png").is_file()
+
+
+def test_mocked_gemini_studio_output_dimensions_match_original(tmp_path, monkeypatch):
+    source = tmp_path / "source.png"
+    before = tmp_path / "studio_before.png"
+    mask = tmp_path / "mask.png"
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (320, 180), (180, 130, 100)).save(source)
+    Image.new("RGB", (320, 180), (244, 241, 236)).save(before)
+    Image.new("L", (320, 180), 128).save(mask)
+    Image.new("RGBA", (512, 512), (245, 198, 96, 255)).save(reference)
+
+    monkeypatch.setattr(
+        "backend.app.services.gemini_tryon._ensure_studio_before",
+        lambda **_kwargs: (before, False),
+    )
+    monkeypatch.setattr(
+        "backend.app.services.gemini_tryon.prepare_tryon_inputs",
+        lambda **_kwargs: {
+            "mask_path": mask,
+            "ref_path": reference,
+            "head_pose": {"yaw_deg": 0.0, "pitch_deg": 0.0, "roll_deg": 0.0},
+            "mask_meta": {"coverage_ratio": 0.02},
+        },
+    )
+    monkeypatch.setattr(
+        "backend.app.services.gemini_tryon._generate_studio_after_with_gemini",
+        lambda *_args: Image.new("RGB", (128, 128), (80, 60, 40)),
+    )
+
+    result = generate_photorealistic_tryon(
+        session_id="session",
+        jewelry_id="asset",
+        jewelry_name="Gold Cuban Chain",
+        slot="neck_chain",
         metal_finish="yellow_gold",
         size_scale=1.0,
         source_image_path=source,
         glb_path=tmp_path / "asset.glb",
         run_dir=tmp_path / "run",
         cloud_consent=True,
+        body_template="male",
         gemini_api_key="dummy",
         gemini_image_model="test-model",
     )
     assert result["status"] == "generated"
-    output = tmp_path / "run" / "tryon_cache" / (
-        "asset_left_ear_yellow_gold_1.00.png"
+    output = studio_after_path(
+        tmp_path / "run",
+        "Gold Cuban Chain",
+        "male",
+        "yellow_gold",
+        1.0,
     )
     with Image.open(output) as generated:
         assert generated.size == (320, 180)
 
 
-def test_tryon_endpoint_returns_cache_result(tmp_path, monkeypatch):
+def test_tryon_endpoint_returns_studio_result(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
     from backend.app import config
@@ -180,9 +230,12 @@ def test_tryon_endpoint_returns_cache_result(tmp_path, monkeypatch):
         lambda **_kwargs: {
             "status": "cached",
             "cache_hit": True,
-            "image_url": "/storage/runs/session/tryon_cache/test.png",
+            "image_url": "/storage/runs/session/studio_after.png",
+            "studio_before_url": "/storage/runs/session/studio_before.png",
+            "studio_after_url": "/storage/runs/session/studio_after.png",
             "fallback": False,
             "fallback_reason": None,
+            "body_template": "male",
         },
     )
 
@@ -197,7 +250,6 @@ def test_tryon_endpoint_returns_cache_result(tmp_path, monkeypatch):
         )
         assert session.status_code == 201
         assets = client.get("/api/v1/assets")
-        assert assets.status_code == 200
         asset_id = next(
             asset["id"]
             for asset in assets.json()
@@ -211,23 +263,24 @@ def test_tryon_endpoint_returns_cache_result(tmp_path, monkeypatch):
                 "metal_finish": "yellow_gold",
                 "size_scale": 1.0,
                 "cloud_consent": True,
+                "body_template": "male",
             },
         )
         assert response.status_code == 200
-        assert response.json()["cache_hit"] is True
+        assert response.json()["studio_before_url"].endswith("studio_before.png")
 
 
 @pytest.mark.skipif(
     os.getenv("JEWELFIT_LIVE_GEMINI_TEST") != "1" or not settings.gemini_api_key,
     reason="Set JEWELFIT_LIVE_GEMINI_TEST=1 with a configured key to run.",
 )
-def test_live_gemini_image_response_dimensions():
+def test_live_gemini_studio_response_dimensions():
     from google import genai
 
     client = genai.Client(api_key=settings.gemini_api_key)
     model = detect_image_model(client)
-    generated = _generate_with_gemini(
-        source_image=Image.new("RGB", (128, 128), (180, 130, 100)),
+    generated = _generate_studio_after_with_gemini(
+        studio_before=Image.new("RGB", (128, 128), (244, 241, 236)),
         mask_image=Image.new("L", (128, 128), 64),
         jewelry_reference=Image.new("RGBA", (128, 128), (245, 198, 96, 255)),
         model_name=model,

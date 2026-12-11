@@ -153,7 +153,7 @@ export default function TryOnCanvas({
     if (!container) return;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x11141a);
+    scene.background = new THREE.Color(0xf4f1ec);
     sceneRef.current = scene;
 
     const width = Math.max(container.clientWidth, 1);
@@ -167,21 +167,21 @@ export default function TryOnCanvas({
       alpha: false,
       preserveDrawingBuffer: true,
     });
-    renderer.setClearColor(0x11141a, 1);
+    renderer.setClearColor(0xf4f1ec, 1);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.domElement.style.display = "block";
     renderer.domElement.style.width = "100%";
     renderer.domElement.style.height = "100%";
     renderer.setSize(width, height, false);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 0.8;
+    renderer.toneMappingExposure = 1.05;
     container.appendChild(renderer.domElement);
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const roomEnvironment = new RoomEnvironment();
     const environmentTexture = pmremGenerator.fromScene(roomEnvironment, 0.04).texture;
     scene.environment = environmentTexture;
-    scene.environmentIntensity = 0.8;
+    scene.environmentIntensity = 0.9;
     roomEnvironment.traverse((child) => {
       if (child instanceof THREE.Mesh) {
         child.geometry.dispose();
@@ -196,12 +196,15 @@ export default function TryOnCanvas({
     controlsRef.current = controls;
 
     // Studio 3-point lighting
-    scene.add(new THREE.AmbientLight(0xffffff, 0.35));
-    scene.add(new THREE.HemisphereLight(0xfff6ed, 0x7a5c4d, 0.55));
-    const key = new THREE.DirectionalLight(0xfff5e8, 1.0);
+    scene.add(new THREE.AmbientLight(0xffffff, 0.42));
+    scene.add(new THREE.HemisphereLight(0xfff7ed, 0xb99e88, 0.68));
+    const key = new THREE.DirectionalLight(0xfff5e8, 1.15);
     key.position.set(160, 220, 240);
     scene.add(key);
-    const rim = new THREE.DirectionalLight(0xc8dcff, 0.5);
+    const fill = new THREE.DirectionalLight(0xf2f6ff, 0.72);
+    fill.position.set(180, 80, 120);
+    scene.add(fill);
+    const rim = new THREE.DirectionalLight(0xc8dcff, 0.62);
     rim.position.set(-200, 120, -180);
     scene.add(rim);
 
