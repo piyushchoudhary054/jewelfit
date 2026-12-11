@@ -1,0 +1,59 @@
+{
+  "capture_mode": "guided_multi_view",
+  "capture_profile": "legacy_three_view",
+  "views": [
+    {
+      "view_name": "front",
+      "source_name": "front.jpg",
+      "selected_file": "selected_views\\view_000.png",
+      "camera_pose_label": "front",
+      "camera_pose_estimated": false,
+      "camera_intrinsics_estimated": false,
+      "sharpness_score": 96.1619,
+      "mean_luma": 134.1033
+    },
+    {
+      "view_name": "left_45",
+      "source_name": "left_45.jpg",
+      "selected_file": "selected_views\\view_001.png",
+      "camera_pose_label": "left_45",
+      "camera_pose_estimated": false,
+      "camera_intrinsics_estimated": false,
+      "sharpness_score": 73.4375,
+      "mean_luma": 129.7818
+    },
+    {
+      "view_name": "right_45",
+      "source_name": "right_45.jpg",
+      "selected_file": "selected_views\\view_002.png",
+      "camera_pose_label": "right_45",
+      "camera_pose_estimated": false,
+      "camera_intrinsics_estimated": false,
+      "sharpness_score": 92.8578,
+      "mean_luma": 131.1774
+    }
+  ],
+  "frame_quality": [
+    {
+      "source_name": "front.jpg",
+      "sharpness_score": 96.1619,
+      "mean_luma": 134.1033,
+      "accepted": true,
+      "reason": "ok"
+    },
+    {
+      "source_name": "left_45.jpg",
+      "sharpness_score": 73.4375,
+      "mean_luma": 129.7818,
+      "accepted": true,
+      "reason": "ok"
+    },
+    {
+      "source_name": "right_45.jpg",
+      "sharpness_score": 92.8578,
+      "mean_luma": 131.1774,
+      "accepted": true,
+      "reason": "ok"
+    }
+  ]
+}

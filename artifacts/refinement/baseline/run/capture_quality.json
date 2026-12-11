@@ -1,0 +1,74 @@
+{
+  "capture_profile": "legacy_three_view",
+  "required_views": [
+    "front",
+    "left_45",
+    "right_45"
+  ],
+  "missing_views": [],
+  "unexpected_views": [],
+  "quality_pass": false,
+  "quality_status": "legacy_low_confidence",
+  "face_visibility": {
+    "all_expected_faces_detected": true,
+    "detector": "mediapipe_face_landmarker"
+  },
+  "pose_estimation": {
+    "camera_intrinsics_estimated": false,
+    "camera_pose_estimated": true,
+    "pose_valid": false,
+    "method": "mediapipe_landmark_yaw_prior"
+  },
+  "frame_overlap": {
+    "mean_iou": 0.4685,
+    "pair_count": 3
+  },
+  "blur_exposure": {
+    "view_000.png": {
+      "sharpness": 96.1619,
+      "luma": 134.1033,
+      "accepted": true
+    },
+    "view_001.png": {
+      "sharpness": 73.4375,
+      "luma": 129.7818,
+      "accepted": true
+    },
+    "view_002.png": {
+      "sharpness": 92.8578,
+      "luma": 131.1774,
+      "accepted": true
+    }
+  },
+  "views": {
+    "front": {
+      "face_visibility": "detected",
+      "pose_estimated": true,
+      "estimated_yaw_deg": 4.586,
+      "expected_yaw_deg": 0.0,
+      "yaw_error_deg": 4.586,
+      "ear_visibility": "mediapipe_does_not_detect_anatomical_ear_landmarks"
+    },
+    "left_45": {
+      "face_visibility": "detected",
+      "pose_estimated": true,
+      "estimated_yaw_deg": 35.0,
+      "expected_yaw_deg": -45.0,
+      "yaw_error_deg": 80.0,
+      "ear_visibility": "mediapipe_does_not_detect_anatomical_ear_landmarks"
+    },
+    "right_45": {
+      "face_visibility": "detected",
+      "pose_estimated": true,
+      "estimated_yaw_deg": -35.0,
+      "expected_yaw_deg": 45.0,
+      "yaw_error_deg": 80.0,
+      "ear_visibility": "mediapipe_does_not_detect_anatomical_ear_landmarks"
+    }
+  },
+  "limitations": [
+    "MediaPipe detects face landmarks, not anatomical ear landmarks.",
+    "Ear close-ups require manual confirmation in the 3D viewer.",
+    "Camera intrinsics are not estimated from browser capture metadata."
+  ]
+}

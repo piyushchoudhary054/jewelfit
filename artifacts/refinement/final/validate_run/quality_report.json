@@ -1,0 +1,224 @@
+{
+  "input_dir": "C:\\Users\\PIYUSH\\Downloads\\jewelfit-project\\jewelfit\\storage\\samples\\c8a3c861-0842-4819-8ab6-ea376ae8f213",
+  "output_dir": "C:\\Users\\PIYUSH\\Downloads\\jewelfit-project\\jewelfit\\artifacts\\refinement\\final\\validate_run",
+  "capture_quality": {
+    "capture_profile": "legacy_three_view",
+    "required_views": [
+      "front",
+      "left_45",
+      "right_45"
+    ],
+    "missing_views": [],
+    "unexpected_views": [],
+    "quality_pass": false,
+    "quality_status": "legacy_low_confidence",
+    "face_visibility": {
+      "all_expected_faces_detected": true,
+      "detector": "mediapipe_face_landmarker"
+    },
+    "pose_estimation": {
+      "camera_intrinsics_estimated": false,
+      "camera_pose_estimated": true,
+      "pose_valid": true,
+      "method": "mediapipe_landmark_yaw_prior"
+    },
+    "frame_overlap": {
+      "mean_iou": 0.4685,
+      "pair_count": 3
+    },
+    "blur_exposure": {
+      "view_000.png": {
+        "sharpness": 96.1619,
+        "luma": 134.1033,
+        "accepted": true
+      },
+      "view_001.png": {
+        "sharpness": 73.4375,
+        "luma": 129.7818,
+        "accepted": true
+      },
+      "view_002.png": {
+        "sharpness": 92.8578,
+        "luma": 131.1774,
+        "accepted": true
+      }
+    },
+    "views": {
+      "front": {
+        "face_visibility": "detected",
+        "pose_estimated": true,
+        "estimated_yaw_deg": -2.63,
+        "estimated_pitch_deg": 12.73,
+        "estimated_roll_deg": 2.036,
+        "expected_yaw_deg": 0.0,
+        "yaw_error_deg": 2.63,
+        "pose_in_expected_range": true,
+        "ear_visibility": "mediapipe_does_not_detect_anatomical_ear_landmarks"
+      },
+      "left_45": {
+        "face_visibility": "detected",
+        "pose_estimated": true,
+        "estimated_yaw_deg": 42.476,
+        "estimated_pitch_deg": 9.0,
+        "estimated_roll_deg": 9.664,
+        "expected_yaw_deg": 45.0,
+        "yaw_error_deg": 2.524,
+        "pose_in_expected_range": true,
+        "ear_visibility": "mediapipe_does_not_detect_anatomical_ear_landmarks"
+      },
+      "right_45": {
+        "face_visibility": "detected",
+        "pose_estimated": true,
+        "estimated_yaw_deg": -40.736,
+        "estimated_pitch_deg": 6.425,
+        "estimated_roll_deg": -3.1,
+        "expected_yaw_deg": -45.0,
+        "yaw_error_deg": 4.264,
+        "pose_in_expected_range": true,
+        "ear_visibility": "mediapipe_does_not_detect_anatomical_ear_landmarks"
+      }
+    },
+    "limitations": [
+      "MediaPipe detects face landmarks, not anatomical ear landmarks.",
+      "Ear close-ups require manual confirmation in the 3D viewer.",
+      "Camera intrinsics are not estimated from browser capture metadata."
+    ],
+    "local_registration": {
+      "left_ear_closeup": {
+        "view_name": "left_ear_closeup",
+        "attempted": false,
+        "success": false,
+        "detector": null,
+        "match_count": 0,
+        "inlier_count": 0,
+        "inlier_ratio": 0.0,
+        "reprojection_rmse_px": null,
+        "estimated_camera_pose": null,
+        "refinement_status": "not_supplied"
+      },
+      "right_ear_closeup": {
+        "view_name": "right_ear_closeup",
+        "attempted": false,
+        "success": false,
+        "detector": null,
+        "match_count": 0,
+        "inlier_count": 0,
+        "inlier_ratio": 0.0,
+        "reprojection_rmse_px": null,
+        "estimated_camera_pose": null,
+        "refinement_status": "not_supplied"
+      },
+      "neck_upper_chest": {
+        "view_name": "neck_upper_chest",
+        "attempted": false,
+        "success": false,
+        "detector": null,
+        "match_count": 0,
+        "inlier_count": 0,
+        "inlier_ratio": 0.0,
+        "reprojection_rmse_px": null,
+        "estimated_camera_pose": null,
+        "refinement_status": "not_supplied"
+      }
+    }
+  },
+  "ingestion": {
+    "total_candidates": 3,
+    "accepted_count": 3,
+    "rejected_count": 0,
+    "selected_views_dir": "artifacts\\refinement\\final\\validate_run\\selected_views",
+    "selected_files": [
+      "artifacts\\refinement\\final\\validate_run\\selected_views\\view_000.png",
+      "artifacts\\refinement\\final\\validate_run\\selected_views\\view_001.png",
+      "artifacts\\refinement\\final\\validate_run\\selected_views\\view_002.png"
+    ],
+    "capture_mode": "guided_multi_view",
+    "view_manifest_path": "artifacts\\refinement\\final\\validate_run\\view_manifest.json"
+  },
+  "facial_identity": {
+    "landmark_fit_rmse_mm": 1.9035,
+    "per_view_rmse_mm": [],
+    "max_view_rmse_mm": null,
+    "pass_under_3_5_mm": true
+  },
+  "mesh_completeness": {
+    "geometry_names": [
+      "eyeballs",
+      "hair_mesh",
+      "head_skin",
+      "irises",
+      "pupils"
+    ],
+    "head_vertex_count": 11536,
+    "head_face_count": 22636
+  },
+  "texture": {
+    "path": "C:\\Users\\PIYUSH\\Downloads\\jewelfit-project\\jewelfit\\artifacts\\refinement\\final\\validate_run\\face_texture.png",
+    "size": [
+      1024,
+      1024
+    ],
+    "pixel_stddev": 25.9237
+  },
+  "local_registration": {
+    "left_ear_closeup": {
+      "view_name": "left_ear_closeup",
+      "attempted": false,
+      "success": false,
+      "detector": null,
+      "match_count": 0,
+      "inlier_count": 0,
+      "inlier_ratio": 0.0,
+      "reprojection_rmse_px": null,
+      "estimated_camera_pose": null,
+      "refinement_status": "not_supplied"
+    },
+    "right_ear_closeup": {
+      "view_name": "right_ear_closeup",
+      "attempted": false,
+      "success": false,
+      "detector": null,
+      "match_count": 0,
+      "inlier_count": 0,
+      "inlier_ratio": 0.0,
+      "reprojection_rmse_px": null,
+      "estimated_camera_pose": null,
+      "refinement_status": "not_supplied"
+    },
+    "neck_upper_chest": {
+      "view_name": "neck_upper_chest",
+      "attempted": false,
+      "success": false,
+      "detector": null,
+      "match_count": 0,
+      "inlier_count": 0,
+      "inlier_ratio": 0.0,
+      "reprojection_rmse_px": null,
+      "estimated_camera_pose": null,
+      "refinement_status": "not_supplied"
+    }
+  },
+  "anchors": {
+    "surface_error": {
+      "frame_count": 35,
+      "max_error_mm": 0.300202,
+      "mean_error_mm": 0.090269
+    },
+    "surface_error_pass_under_1_mm": true
+  },
+  "runtime": {
+    "reconstruction_sec": 18.314,
+    "peak_vram_mb": 0.0,
+    "ram_consumption_measured": false
+  },
+  "visual_comparison": {
+    "measured": false,
+    "reason": "A rendered before/after comparison requires a shared consented test capture and a renderer."
+  },
+  "limitations": [
+    "MediaPipe provides face landmarks, not anatomical ear landmarks.",
+    "Camera intrinsics are not estimated from browser metadata.",
+    "A 3-view legacy capture is explicitly low confidence.",
+    "Manual ear annotations are the authoritative ear strategy in this phase."
+  ]
+}

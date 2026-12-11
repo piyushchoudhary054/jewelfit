@@ -1,0 +1,80 @@
+{
+  "face_type": "oblong",
+  "face_ratios": {
+    "forehead_to_cheek": 0.9943,
+    "jaw_to_cheek": 0.8271,
+    "height_to_cheek": 1.5656
+  },
+  "skin_rgb": [
+    113,
+    90,
+    72
+  ],
+  "skin_hex": "#715a48",
+  "hair_length": "long",
+  "hair_color_rgb": [
+    33,
+    32,
+    32
+  ],
+  "hair_color_hex": "#212020",
+  "hairstyle_selection": "auto",
+  "applied_hair_length": "long",
+  "hairline_above_brow_mm": 24.19,
+  "head_pose": {
+    "yaw_deg": 4.586,
+    "pitch_deg": 1.441,
+    "roll_deg": 2.036
+  },
+  "visible_ear": "left",
+  "photo_projection": [
+    [
+      0.00278964,
+      0.0
+    ],
+    [
+      -0.0,
+      -0.00371951
+    ],
+    [
+      -0.0,
+      0.0
+    ],
+    [
+      0.59148544,
+      0.53718033
+    ]
+  ],
+  "photo_anchors_2d": {
+    "left": {
+      "helix": [
+        0.44512,
+        0.673429
+      ],
+      "lobe": [
+        0.436751,
+        0.746813
+      ]
+    },
+    "right": {
+      "helix": [
+        0.738992,
+        0.663095
+      ],
+      "lobe": [
+        0.751248,
+        0.735502
+      ]
+    }
+  },
+  "interocular_px": 179.965,
+  "face_width_px": 264.994,
+  "face_width_norm": 0.258783,
+  "interocular_to_face_width": 0.679128,
+  "reference_image_size": {
+    "width": 1024,
+    "height": 768
+  },
+  "reference_image_name": "view_000.png",
+  "brow_top_y": 18.419193361962503
+}
