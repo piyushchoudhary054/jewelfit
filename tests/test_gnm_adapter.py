@@ -185,6 +185,45 @@ def test_solved_ear_anchors_remain_within_one_mm_of_exported_head_surface(tmp_pa
 
 
 @pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
+def test_manual_ear_annotations_snap_store_normals_and_delete(tmp_path):
+    import json
+    import trimesh
+    from pipeline.landmarks.ear_anchors import solve_ear_anchors
+
+    template = GnmTemplateAdapter()
+    head = template.generate_mesh()
+    scene = trimesh.Scene()
+    scene.add_geometry(head, node_name="head_skin", geom_name="head_skin")
+    scene.export(tmp_path / "reconstructed.glb")
+    source = template.ear_landmarks_for_mesh(head, offset_mm=0.0)
+    point = source["left"]["lobe_tip"]["position_xyz"]
+
+    solved = solve_ear_anchors(
+        tmp_path,
+        manual_overrides={
+            "left": {
+                "ear_attachment": {"position_xyz": point},
+            },
+        },
+    )
+
+    annotation = json.loads(
+        (tmp_path / "ear_annotations.json").read_text(encoding="utf-8")
+    )["annotations"]["left"]["ear_attachment"]
+    assert annotation["source"] == "manual"
+    assert annotation["confidence"] >= 0.0
+    assert np.linalg.norm(annotation["normal_xyz"]) == pytest.approx(1.0, abs=1e-4)
+    assert np.linalg.norm(annotation["up_xyz"]) == pytest.approx(1.0, abs=1e-4)
+    assert "ear_attachment" in solved["ears"]["left"]["targets"]
+
+    deleted = solve_ear_anchors(
+        tmp_path,
+        delete_annotations={"left": ["ear_attachment"]},
+    )
+    assert "ear_attachment" not in deleted["ears"]["left"]["targets"]
+
+
+@pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
 def test_gnm_builds_short_and_ear_clear_long_hair():
     template = GnmTemplateAdapter()
     head = template.generate_mesh()
@@ -199,7 +238,7 @@ def test_gnm_builds_short_and_ear_clear_long_hair():
     assert long.visual.material.metallicFactor == 0.0
     hair_surface_distances = cKDTree(head.vertices).query(long.vertices)[0]
     assert hair_surface_distances.min() < 0.2
-    assert 2.0 < hair_surface_distances.max() < 3.2
+    assert 4.0 < hair_surface_distances.max() < 5.2
     assert long.is_watertight
     centers = long.triangles_center
     ear_front = centers[

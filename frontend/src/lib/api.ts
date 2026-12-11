@@ -34,7 +34,37 @@ export interface UploadedScanResponse {
   job: ReconstructionJob;
 }
 
-export type GuidedView = "front" | "left_45" | "right_45";
+export type GuidedView =
+  | "front"
+  | "left_45"
+  | "right_45"
+  | "left_profile"
+  | "right_profile"
+  | "left_ear_closeup"
+  | "right_ear_closeup"
+  | "nose_closeup"
+  | "neck_upper_chest";
+export type EarAnnotationTarget =
+  | "lobe_tip"
+  | "tragus"
+  | "ear_attachment"
+  | "helix_apex"
+  | "helix_reference";
+
+export const LEGACY_GUIDED_VIEW_NAMES: GuidedView[] = [
+  "front",
+  "left_45",
+  "right_45",
+];
+export const FULL_GUIDED_VIEW_NAMES: GuidedView[] = [
+  ...LEGACY_GUIDED_VIEW_NAMES,
+  "left_profile",
+  "right_profile",
+  "left_ear_closeup",
+  "right_ear_closeup",
+  "nose_closeup",
+  "neck_upper_chest",
+];
 export type AttachmentTarget =
   | "lobe"
   | "helix"
@@ -137,19 +167,22 @@ export async function getSavedAvatarAnchors(sessionId: string): Promise<EarAncho
 export async function uploadScan(
   files: File[],
   consent: boolean,
-  viewNames: GuidedView[] = ["front", "left_45", "right_45"],
+  viewNames?: GuidedView[],
 ): Promise<UploadedScanResponse> {
   const formData = new FormData();
   formData.append("consent", String(consent));
   if (files.length === 1) {
     formData.append("file", files[0]);
     formData.append("name", files[0].name.replace(/\.[^.]+$/, ""));
-  } else if (files.length === 3) {
+  } else if (files.length === 3 || files.length === 9) {
     files.forEach((file) => formData.append("files", file));
-    viewNames.forEach((viewName) => formData.append("view_names", viewName));
+    const names = viewNames ?? (
+      files.length === 9 ? FULL_GUIDED_VIEW_NAMES : LEGACY_GUIDED_VIEW_NAMES
+    );
+    names.forEach((viewName) => formData.append("view_names", viewName));
     formData.append("name", "Guided multi-view capture");
   } else {
-    throw new Error("Choose one photo/video or exactly three guided-view photos.");
+    throw new Error("Choose one photo/video, three legacy views, or nine full views.");
   }
 
   const response = await fetch(`${API_BASE}/api/v1/sessions/upload`, {
@@ -168,6 +201,20 @@ export async function getReconstructionJob(jobId: string): Promise<Reconstructio
 
 export async function getSessionAnchors(sessionId: string): Promise<EarAnchorsResponse> {
   const response = await fetch(`${API_BASE}/api/v1/sessions/${sessionId}/anchors`);
+  if (!response.ok) throw await responseError(response);
+  return response.json();
+}
+
+export async function deleteSessionAnnotation(
+  sessionId: string,
+  side: "left" | "right",
+  name: EarAnnotationTarget,
+): Promise<EarAnchorsResponse> {
+  const response = await fetch(`${API_BASE}/api/v1/sessions/${sessionId}/anchors`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ delete: { [side]: [name] } }),
+  });
   if (!response.ok) throw await responseError(response);
   return response.json();
 }

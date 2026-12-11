@@ -50,6 +50,11 @@ def resize_max_dim(img: Image.Image, max_dim: int = 1024) -> Image.Image:
     return img.resize(new_size, Image.Resampling.LANCZOS)
 
 
+def _average_hash(img: Image.Image, size: int = 16) -> np.ndarray:
+    gray = np.asarray(img.convert("L").resize((size, size)), dtype=np.float32)
+    return gray > gray.mean()
+
+
 def ingest_media(
     input_path: Path,
     output_dir: Path,
@@ -121,6 +126,7 @@ def ingest_media(
     evaluations: list[FrameQuality] = []
     accepted_paths: list[Path] = []
     quality_by_path: dict[Path, FrameQuality] = {}
+    accepted_hashes: list[np.ndarray] = []
 
     for p in candidate_images:
         with Image.open(p) as im:
@@ -136,10 +142,20 @@ def ingest_media(
                 evaluations.append(quality)
                 quality_by_path[p] = quality
                 continue
+            image_hash = _average_hash(rgb)
+            if accepted_hashes and any(
+                float(np.mean(image_hash != previous)) <= 0.02
+                for previous in accepted_hashes
+            ):
+                quality = FrameQuality(str(p), sharp, luma, False, "duplicate")
+                evaluations.append(quality)
+                quality_by_path[p] = quality
+                continue
             quality = FrameQuality(str(p), sharp, luma, True, "ok")
             evaluations.append(quality)
             quality_by_path[p] = quality
             accepted_paths.append(p)
+            accepted_hashes.append(image_hash)
 
     # Evenly subsample down to max_frames
     if len(accepted_paths) > max_frames:
@@ -182,6 +198,9 @@ def ingest_media(
                 "view_name": named_views.get(src.name),
                 "source_name": src.name,
                 "selected_file": str(dst.relative_to(output_dir)),
+                "camera_pose_label": named_views.get(src.name),
+                "camera_pose_estimated": False,
+                "camera_intrinsics_estimated": False,
                 "sharpness_score": round(quality.sharpness_score, 4),
                 "mean_luma": round(quality.mean_luma, 4),
             }
@@ -204,6 +223,23 @@ def ingest_media(
         json.dumps(
             {
                 "capture_mode": capture_mode,
+                "capture_profile": (
+                    "full_nine_view"
+                    if set(named_views.values()) == {
+                        "front",
+                        "left_45",
+                        "right_45",
+                        "left_profile",
+                        "right_profile",
+                        "left_ear_closeup",
+                        "right_ear_closeup",
+                        "nose_closeup",
+                        "neck_upper_chest",
+                    }
+                    else "legacy_three_view"
+                    if len(candidate_images) == 3
+                    else "single_view"
+                ),
                 "views": selected_manifest,
                 "frame_quality": [
                     {

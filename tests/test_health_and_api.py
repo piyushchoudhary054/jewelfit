@@ -3,6 +3,7 @@ from __future__ import annotations
 from io import BytesIO
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 from fastapi.testclient import TestClient
 import trimesh
@@ -78,6 +79,33 @@ def test_consent_required_and_user_upload_queues_reconstruction(tmp_path, monkey
             "left_45",
             "right_45",
         }
+
+        full_names = [
+            "front",
+            "left_45",
+            "right_45",
+            "left_profile",
+            "right_profile",
+            "left_ear_closeup",
+            "right_ear_closeup",
+            "nose_closeup",
+            "neck_upper_chest",
+        ]
+        full = client.post(
+            "/api/v1/sessions/upload",
+            data={
+                "consent": "true",
+                "view_names": full_names,
+            },
+            files=[
+                ("files", (f"{name}.png", image_bytes, "image/png"))
+                for name in full_names
+            ],
+        )
+        assert full.status_code == 201
+        full_input = Path(full.json()["session"]["input_path"])
+        full_manifest = (full_input / "view_manifest.json").read_text(encoding="utf-8")
+        assert '"capture_profile": "full_nine_view"' in full_manifest
 
 
 def test_health_and_session_lifecycle(tmp_path, monkeypatch):
@@ -174,4 +202,8 @@ def test_health_and_session_lifecycle(tmp_path, monkeypatch):
             json={"left": {"lobe_tip": {"position_xyz": manual_position}}},
         )
         assert manual_res.status_code == 200
-        assert manual_res.json()["ears"]["left"]["targets"]["lobe"]["position_xyz"] == manual_position
+        solved_position = np.asarray(
+            manual_res.json()["ears"]["left"]["targets"]["lobe"]["position_xyz"]
+        )
+        head = avatar.geometry["head_skin"]
+        assert np.linalg.norm(head.vertices - solved_position, axis=1).min() < 1.0

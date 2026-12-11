@@ -36,3 +36,20 @@ def test_ingest_accepts_a_single_photo(tmp_path):
     assert metrics["total_candidates"] == 1
     assert metrics["accepted_count"] == 1
     assert (tmp_path / "photo_run" / "selected_views" / "view_000.png").is_file()
+
+
+def test_ingest_rejects_duplicate_frames(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    pixels = np.random.default_rng(7).integers(
+        30, 220, size=(180, 240, 3), dtype=np.uint8
+    )
+    Image.fromarray(pixels).save(source / "front.png")
+    Image.fromarray(pixels).save(source / "left_45.png")
+
+    metrics = ingest_media(source, tmp_path / "run", max_frames=8)
+
+    assert metrics["accepted_count"] == 1
+    assert metrics["rejected_count"] == 1
+    frame_quality = (tmp_path / "run" / "view_manifest.json")
+    assert '"reason": "duplicate"' in frame_quality.read_text(encoding="utf-8")

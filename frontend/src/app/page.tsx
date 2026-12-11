@@ -8,7 +8,10 @@ import {
   AttachmentTarget,
   AppearanceProfile,
   createAndRunSyntheticSession,
+  deleteSessionAnnotation,
   EarAnchorsResponse,
+  EarAnnotationTarget,
+  FULL_GUIDED_VIEW_NAMES,
   GuidedView,
   getJewelryAssets,
   getReconstructionJob,
@@ -23,6 +26,30 @@ import {
   uploadScan,
 } from "@/lib/api";
 import type { AnchorFrame } from "@/lib/api";
+
+const GUIDED_VIEW_LABELS: Record<GuidedView, string> = {
+  front: "Front",
+  left_45: "Left 45°",
+  right_45: "Right 45°",
+  left_profile: "Left profile",
+  right_profile: "Right profile",
+  left_ear_closeup: "Left ear close-up",
+  right_ear_closeup: "Right ear close-up",
+  nose_closeup: "Nose close-up",
+  neck_upper_chest: "Neck + upper chest",
+};
+const GUIDED_VIEW_YAW: Record<GuidedView, number> = {
+  front: 0,
+  left_45: -45,
+  right_45: 45,
+  left_profile: -90,
+  right_profile: 90,
+  left_ear_closeup: -90,
+  right_ear_closeup: 90,
+  nose_closeup: 0,
+  neck_upper_chest: 0,
+};
+
 async function waitForReconstruction(
   jobId: string,
   onProgress: (job: ReconstructionJob) => void
@@ -34,6 +61,7 @@ async function waitForReconstruction(
     if (job.stage === "failed") {
       throw new Error(job.error_message || "Reconstruction failed.");
     }
+
     await new Promise((resolve) => window.setTimeout(resolve, 1000));
   }
   throw new Error("Reconstruction is taking longer than expected. Check the job status and try again.");
@@ -60,6 +88,12 @@ export default function StudioPage() {
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>("three_quarter");
   const [offsetMm, setOffsetMm] = useState<[number, number, number]>([0, 0, 0]);
   const [pickLandmarkMode, setPickLandmarkMode] = useState(false);
+  const [earAnnotationTarget, setEarAnnotationTarget] =
+    useState<EarAnnotationTarget>("lobe_tip");
+  const [showWireframe, setShowWireframe] = useState(false);
+  const [showLandmarks, setShowLandmarks] = useState(false);
+  const [showAnchors, setShowAnchors] = useState(false);
+  const [showJewelry, setShowJewelry] = useState(true);
   const [loading, setLoading] = useState(false);
   const [uploadFiles, setUploadFiles] = useState<File[]>([]);
   const [capturedViews, setCapturedViews] = useState<Partial<Record<GuidedView, File>>>({});
@@ -335,17 +369,17 @@ export default function StudioPage() {
       });
       const nextViews = { ...capturedViews, [activeGuidedView]: file };
       setCapturedViews(nextViews);
-      const orderedFiles = (["front", "left_45", "right_45"] as const)
+      const orderedFiles = FULL_GUIDED_VIEW_NAMES
         .map((view) => nextViews[view])
         .filter((viewFile): viewFile is File => Boolean(viewFile));
       setSourceMedia(orderedFiles, true);
-      const nextView = (["front", "left_45", "right_45"] as const)
+      const nextView = FULL_GUIDED_VIEW_NAMES
         .find((view) => !nextViews[view]);
       if (nextView) setActiveGuidedView(nextView);
       setErrorMessage("");
       setJobStatus(
-        orderedFiles.length === 3
-          ? "All three views captured. Confirm consent and upload for reconstruction."
+        orderedFiles.length === FULL_GUIDED_VIEW_NAMES.length
+          ? "All nine views captured. Confirm consent and upload for reconstruction."
           : `${activeGuidedView.replace("_", " ")} view captured. Continue with the next guided pose.`,
       );
     }, "image/jpeg", 0.92);
@@ -435,16 +469,19 @@ export default function StudioPage() {
 
   const handleUpload = async () => {
     if (!uploadFiles.length || !consent) return;
-    if (uploadFiles.length !== 1 && uploadFiles.length !== 3) {
-      setErrorMessage("Choose one photo/video or exactly three guided-view photos.");
+    if (![1, 3, 9].includes(uploadFiles.length)) {
+      setErrorMessage("Choose one photo/video, three legacy views, or nine full views.");
       return;
     }
     if (uploadFiles.reduce((total, file) => total + file.size, 0) > 250 * 1024 * 1024) {
       setErrorMessage("Choose a photo or video smaller than 250 MB.");
       return;
     }
-    if (uploadFiles.length === 3 && uploadFiles.some((file) => !file.type.startsWith("image/"))) {
-      setErrorMessage("Guided multi-view capture accepts three photos, not videos.");
+    if (
+      (uploadFiles.length === 3 || uploadFiles.length === 9)
+      && uploadFiles.some((file) => !file.type.startsWith("image/"))
+    ) {
+      setErrorMessage("Guided multi-view capture accepts still photos, not videos.");
       return;
     }
 
@@ -452,7 +489,11 @@ export default function StudioPage() {
     setErrorMessage("");
     setJobStatus("Uploading media...");
     try {
-      const { session, job } = await uploadScan(uploadFiles, consent);
+      const { session, job } = await uploadScan(
+        uploadFiles,
+        consent,
+        uploadFiles.length === 9 ? FULL_GUIDED_VIEW_NAMES : undefined,
+      );
       setSessionId(session.id);
       setJobStatus("Upload saved locally. Reconstructing the face...");
       await waitForReconstruction(job.id, (currentJob) => {
@@ -481,23 +522,21 @@ export default function StudioPage() {
 
   const handlePickPoint = async (xyz: [number, number, number]) => {
     if (!sessionId) return;
-    const body = target === "lobe" || target === "helix"
-      ? {
-          [earSide]: {
-            [target === "lobe" ? "lobe_tip" : "helix_apex"]: {
-              position_xyz: xyz,
-            },
-          },
-        }
-      : target.startsWith("nose_")
+    const body = target.startsWith("nose_")
         ? { nose: { [target]: { position_xyz: xyz } } }
-        : {
+        : target === "neck_chain_curve"
+          ? {
             neck: {
               neck_chain_curve: (anchors?.neck?.neck_chain_curve ?? []).map(
                 (frame, index) => index === 6 ? { ...frame, position_xyz: xyz } : frame,
               ),
             },
-          };
+          }
+          : {
+              [earSide]: {
+                [earAnnotationTarget]: { position_xyz: xyz },
+              },
+            };
     try {
       const res = await fetch(`${API_BASE}/api/v1/sessions/${sessionId}/anchors`, {
         method: "POST",
@@ -512,6 +551,23 @@ export default function StudioPage() {
       setPickLandmarkMode(false);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not update the ear anchor.");
+    }
+  };
+
+  const handleDeleteEarAnnotation = async () => {
+    if (!sessionId) return;
+    setErrorMessage("");
+    try {
+      setAnchors(
+        await deleteSessionAnnotation(sessionId, earSide, earAnnotationTarget),
+      );
+      setJobStatus(`Deleted ${earAnnotationTarget} annotation.`);
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : "Could not delete the ear annotation.",
+      );
     }
   };
 
@@ -638,12 +694,15 @@ export default function StudioPage() {
           accept="image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/x-msvideo,video/x-matroska,video/webm"
           onChange={(event) => {
             const files = Array.from(event.target.files ?? []);
-            if (files.length === 2 || files.length > 3) {
-              setErrorMessage("Choose one photo/video or exactly three photos in front, left 45°, right 45° order.");
+            if (![1, 3, 9].includes(files.length)) {
+              setErrorMessage("Choose one photo/video, three legacy views, or nine full views.");
               return;
             }
-            if (files.length === 3 && files.some((file) => !file.type.startsWith("image/"))) {
-              setErrorMessage("Guided multi-view upload requires three photos.");
+            if (
+              (files.length === 3 || files.length === 9)
+              && files.some((file) => !file.type.startsWith("image/"))
+            ) {
+              setErrorMessage("Guided multi-view upload requires still photos.");
               return;
             }
             setSourceMedia(files);
@@ -769,7 +828,7 @@ export default function StudioPage() {
           <div style={{ position: "absolute", left: 14, right: 14, bottom: 14, zIndex: 2, display: "grid", gap: 8 }}>
             {cameraActive && (
               <div style={{ padding: 9, borderRadius: 10, background: "rgba(7,9,12,.78)", color: "#e5e7eb", fontSize: 11 }}>
-                Pose: {activeGuidedView === "front" ? "front" : activeGuidedView === "left_45" ? "left 45°" : "right 45°"}
+                Pose: {GUIDED_VIEW_LABELS[activeGuidedView]}
                 {" · "}Lighting {liveQuality.initialized && liveQuality.luma >= 30 && liveQuality.luma <= 220 ? "good" : "adjust"}
                 {" · "}Focus {liveQuality.initialized && liveQuality.sharpness >= 8 ? "good" : "hold still"}
               </div>
@@ -777,11 +836,7 @@ export default function StudioPage() {
             <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 6 }}>
               {cameraActive ? (
                 <>
-                  {([
-                    ["front", "Front"],
-                    ["left_45", "Left 45°"],
-                    ["right_45", "Right 45°"],
-                  ] as const).map(([view, label]) => (
+                  {FULL_GUIDED_VIEW_NAMES.map((view) => (
                     <button
                       key={view}
                       type="button"
@@ -795,7 +850,7 @@ export default function StudioPage() {
                         background: "rgba(17,20,26,.92)",
                       }}
                     >
-                      {capturedViews[view] ? "✓ " : ""}{label}
+                      {capturedViews[view] ? "✓ " : ""}{GUIDED_VIEW_LABELS[view]}
                     </button>
                   ))}
                   <button type="button" onClick={captureGuidedView} disabled={recording || loading} style={controlButton}>
@@ -823,9 +878,41 @@ export default function StudioPage() {
             <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "2px 2px 8px" }}>
               <strong style={{ fontSize: 13 }}>3D Model</strong>
               <div style={{ display: "flex", gap: 6 }}>
+                <select
+                  aria-label="Ear annotation target"
+                  value={earAnnotationTarget}
+                  onChange={(event) =>
+                    setEarAnnotationTarget(event.target.value as EarAnnotationTarget)
+                  }
+                  style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}
+                >
+                  <option value="lobe_tip">Ear lobe</option>
+                  <option value="tragus">Tragus</option>
+                  <option value="ear_attachment">Ear attachment / piercing</option>
+                  <option value="helix_apex">Helix apex</option>
+                  <option value="helix_reference">Helix reference</option>
+                </select>
                 <button type="button" onClick={() => setPickLandmarkMode((value) => !value)} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
-                  {pickLandmarkMode ? "Cancel 3D pick" : "3D Anchor"}
+                  {pickLandmarkMode ? "Cancel 3D pick" : "Mark 3D ear point"}
                 </button>
+                <button type="button" onClick={() => void handleDeleteEarAnnotation()} disabled={!sessionId} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
+                  Delete point
+                </button>
+                <button type="button" onClick={() => setShowWireframe((value) => !value)} aria-pressed={showWireframe} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
+                  Wireframe
+                </button>
+                <button type="button" onClick={() => setShowLandmarks((value) => !value)} aria-pressed={showLandmarks} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
+                  Landmarks
+                </button>
+                <button type="button" onClick={() => setShowAnchors((value) => !value)} aria-pressed={showAnchors} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
+                  Anchors
+                </button>
+                <button type="button" onClick={() => setShowJewelry((value) => !value)} aria-pressed={showJewelry} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>
+                  {showJewelry ? "Before" : "After"}
+                </button>
+                <button type="button" onClick={() => setCameraPreset("front")} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>Front</button>
+                <button type="button" onClick={() => setCameraPreset("left_profile")} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>Left profile</button>
+                <button type="button" onClick={() => setCameraPreset("right_profile")} style={{ ...controlButton, padding: "5px 8px", fontSize: 11 }}>Right profile</button>
                 <button type="button" onClick={() => setModelExpanded((value) => !value)} aria-label={modelExpanded ? "Exit fullscreen 3D model" : "Expand 3D model"} style={{ ...controlButton, padding: "5px 9px" }}>
                   {modelExpanded ? "×" : "⛶"}
                 </button>
@@ -842,8 +929,15 @@ export default function StudioPage() {
                 earSide={earSide}
                 anchorTarget={target}
                 jewelryScale={jewelrySize}
+                defaultScaleMm={selectedAsset?.default_scale_mm ?? 10}
                 offsetMm={offsetMm}
                 pickLandmarkMode={pickLandmarkMode}
+                anchors={anchors}
+                neckChainAnchors={anchors?.neck?.neck_chain_curve}
+                showJewelry={showJewelry}
+                showWireframe={showWireframe}
+                showLandmarks={showLandmarks}
+                showAnchors={showAnchors}
                 onPickPoint={handlePickPoint}
                 onError={setErrorMessage}
               />
@@ -926,7 +1020,7 @@ export default function StudioPage() {
       <section aria-label="Upload or capture a face photo" style={{ padding: 14, marginBottom: 16, border: "1px solid #2d323d", borderRadius: 14, background: "#151820" }}>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
           <div style={{ flex: "1 1 300px", fontSize: 13 }}>
-            <span style={{ display: "block", marginBottom: 6, color: "#cbd5e1" }}>One photo/video or three guided photos (250 MB total max)</span>
+            <span style={{ display: "block", marginBottom: 6, color: "#cbd5e1" }}>One photo/video, three legacy views, or nine full views (250 MB total max)</span>
             <span style={{ color: "#9aa4b2", fontSize: 12 }}>
               {uploadFiles.length ? uploadFiles.map((file) => file.name).join(" • ") : "No media selected"}
             </span>
@@ -970,11 +1064,7 @@ export default function StudioPage() {
           ) : (
             <>
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                {([
-                  ["front", "Front"],
-                  ["left_45", "Left 45°"],
-                  ["right_45", "Right 45°"],
-                ] as const).map(([view, label]) => (
+                {FULL_GUIDED_VIEW_NAMES.map((view) => (
                   <button
                     key={view}
                     type="button"
@@ -988,13 +1078,13 @@ export default function StudioPage() {
                       color: capturedViews[view] ? "#86efac" : undefined,
                     }}
                   >
-                    {capturedViews[view] ? "✓ " : ""}{label}
+                    {capturedViews[view] ? "✓ " : ""}{GUIDED_VIEW_LABELS[view]}
                   </button>
                 ))}
               </div>
-              <div aria-label={`Pose guidance: target yaw ${activeGuidedView === "front" ? 0 : activeGuidedView === "left_45" ? -45 : 45} degrees`} style={{ display: "flex", alignItems: "center", gap: 8, color: "#cbd5e1", fontSize: 12 }}>
-                <span aria-hidden="true" style={{ display: "grid", placeItems: "center", width: 34, height: 34, border: "1px solid #566171", borderRadius: "50%", color: "#f5c96b", fontSize: 20, transform: `rotate(${activeGuidedView === "left_45" ? -45 : activeGuidedView === "right_45" ? 45 : 0}deg)` }}>↑</span>
-                Aim for {activeGuidedView === "front" ? "front (0°)" : activeGuidedView === "left_45" ? "left 45°" : "right 45°"}
+              <div aria-label={`Pose guidance: target yaw ${GUIDED_VIEW_YAW[activeGuidedView]} degrees`} style={{ display: "flex", alignItems: "center", gap: 8, color: "#cbd5e1", fontSize: 12 }}>
+                <span aria-hidden="true" style={{ display: "grid", placeItems: "center", width: 34, height: 34, border: "1px solid #566171", borderRadius: "50%", color: "#f5c96b", fontSize: 20, transform: `rotate(${GUIDED_VIEW_YAW[activeGuidedView]}deg)` }}>↑</span>
+                Aim for {GUIDED_VIEW_LABELS[activeGuidedView]} ({GUIDED_VIEW_YAW[activeGuidedView]}°)
               </div>
               <button type="button" onClick={captureGuidedView} disabled={recording || loading} style={controlButton}>
                 Capture {activeGuidedView.replace("_", " ")} view

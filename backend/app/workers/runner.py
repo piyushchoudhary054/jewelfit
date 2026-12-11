@@ -131,6 +131,7 @@ def execute_reconstruction_job(db: Session, job_id: str, prefer_colmap: bool = T
             },
             "ingestion": ingest_metrics,
             "template_used": anchors["template_used"],
+            "capture_quality": reconstruction_metrics.get("capture_quality"),
         }
         (run_dir / "quality_report.json").write_text(
             json.dumps(quality_report, indent=2),

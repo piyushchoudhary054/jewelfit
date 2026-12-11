@@ -28,6 +28,7 @@ from pipeline.landmarks.appearance_analyzer import (
     save_appearance,
 )
 from pipeline.reconstruct.face_texture import apply_face_texture, apply_skin_material
+from pipeline.capture_quality import analyze_capture_quality
 from pipeline.templates.hair_builder import build_hair_mesh
 from pipeline.templates.flame_adapter import get_active_template
 
@@ -106,6 +107,15 @@ class NeuralFallbackBackend(ReconstructionBackend):
                     if index != front_index
                 ],
             ]
+        capture_quality = analyze_capture_quality(
+            views_dir,
+            input_manifest,
+            observations,
+        )
+        (session_dir / "capture_quality.json").write_text(
+            json.dumps(capture_quality, indent=2),
+            encoding="utf-8",
+        )
         face_observation = observations[0] if observations else None
 
         appearance = (
@@ -185,6 +195,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
             appearance["hair_length"],
             brow_top_y=appearance.get("brow_top_y"),
             hair_rgb=appearance["hair_color_rgb"],
+            hair_volume_mm=4.5 if appearance["hair_length"] == "long" else 2.5,
         )
         scene.add_geometry(hair_mesh, node_name="hair_mesh", geom_name="hair_mesh")
 
@@ -240,6 +251,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
             "landmark_count": sum(len(item.points_xyz) for item in observations),
             "scale_confidence": round(min(1.0, eye_distance_px / 80.0), 4),
             "ear_visibility_confidence": round(ear_confidence, 4),
+            "capture_quality": capture_quality,
         }
         return ReconstructionResult(
             mesh_glb_path=str(out_glb),

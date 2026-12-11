@@ -28,7 +28,18 @@ import trimesh
 router = APIRouter(prefix="/api/v1/sessions", tags=["sessions"])
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
-GUIDED_VIEW_NAMES = ("front", "left_45", "right_45")
+LEGACY_GUIDED_VIEW_NAMES = ("front", "left_45", "right_45")
+FULL_GUIDED_VIEW_NAMES = (
+    "front",
+    "left_45",
+    "right_45",
+    "left_profile",
+    "right_profile",
+    "left_ear_closeup",
+    "right_ear_closeup",
+    "nose_closeup",
+    "neck_upper_chest",
+)
 MAX_UPLOAD_BYTES = 250 * 1024 * 1024
 
 
@@ -66,8 +77,11 @@ def upload_session(
     incoming_files = [file] if file is not None else (files or [])
     if not incoming_files:
         raise HTTPException(status_code=400, detail="Choose a photo, guided image sequence, or video.")
-    if len(incoming_files) not in {1, 3}:
-        raise HTTPException(status_code=400, detail="Guided capture requires exactly three images.")
+    if len(incoming_files) not in {1, 3, 9}:
+        raise HTTPException(
+            status_code=400,
+            detail="Capture requires one image/video, three legacy views, or nine full views.",
+        )
 
     original_names = [
         (upload.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
@@ -79,18 +93,25 @@ def upload_session(
             status_code=415,
             detail="Upload a supported video (MP4, MOV, AVI, MKV, WebM) or image (JPG, PNG, WebP).",
         )
-    is_guided_sequence = len(incoming_files) == 3
+    is_guided_sequence = len(incoming_files) in {3, 9}
     if is_guided_sequence and any(extension not in IMAGE_EXTENSIONS for extension in extensions):
         raise HTTPException(status_code=415, detail="Guided capture accepts three still images only.")
-    selected_view_names = view_names or list(GUIDED_VIEW_NAMES)
+    expected_view_names = (
+        FULL_GUIDED_VIEW_NAMES
+        if len(incoming_files) == 9
+        else LEGACY_GUIDED_VIEW_NAMES
+    )
+    selected_view_names = view_names or list(expected_view_names)
     if is_guided_sequence and (
-        len(selected_view_names) != 3
-        or set(selected_view_names) != set(GUIDED_VIEW_NAMES)
-        or len(set(selected_view_names)) != 3
+        len(selected_view_names) != len(expected_view_names)
+        or set(selected_view_names) != set(expected_view_names)
+        or len(set(selected_view_names)) != len(expected_view_names)
     ):
         raise HTTPException(
             status_code=400,
-            detail="Guided view names must be front, left_45, and right_45.",
+            detail=(
+                "Guided view names must match the selected capture profile."
+            ),
         )
 
     safe_name = re.sub(
@@ -137,6 +158,11 @@ def upload_session(
                 json.dumps(
                     {
                         "capture_mode": "guided_multi_view",
+                        "capture_profile": (
+                            "full_nine_view"
+                            if len(incoming_files) == 9
+                            else "legacy_three_view"
+                        ),
                         "view_names": selected_view_names,
                     },
                     indent=2,
@@ -248,7 +274,11 @@ def update_session_anchors(
         overrides["nose"] = payload.nose
     if payload.neck:
         overrides["neck"] = payload.neck
-    updated = solve_ear_anchors(run_dir, manual_overrides=overrides)
+    updated = solve_ear_anchors(
+        run_dir,
+        manual_overrides=overrides,
+        delete_annotations=payload.delete,
+    )
     session.anchors_json_path = str(run_dir / "ear_anchors.json")
     (run_dir / "anchors.json").write_text(
         json.dumps(updated, indent=2),

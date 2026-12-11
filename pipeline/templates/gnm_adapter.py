@@ -35,7 +35,9 @@ _MODEL_ARRAYS = (
     "variant",
 )
 _IDENTITY_COMPONENTS_TO_FIT = 40
-_IDENTITY_REGULARIZATION = 0.04
+_IDENTITY_REGULARIZATION = 0.025
+_FIT_MAX_NFEV = 240
+_FIT_TOLERANCE = 1e-6
 _FACE_SHAPE_NAMES = {"oval", "round", "square", "heart", "oblong"}
 _JAW_LANDMARKS = {172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397}
 _FOREHEAD_LANDMARKS = {10, 338, 297, 332, 284, 251, 389, 356, 127, 162, 21, 54, 103, 67, 109}
@@ -348,7 +350,7 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
         initial_identity: NDArray[np.float64],
         face_type: str | None = None,
         face_ratios: dict | None = None,
-    ) -> tuple[list[dict], NDArray[np.float64], float]:
+    ) -> tuple[list[dict], NDArray[np.float64], float, list[float]]:
         if not point_views:
             raise ValueError("GNM face fitting requires at least one landmark view.")
         base = self._base_vertices()
@@ -466,17 +468,18 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
             scale_index = component_count + index * 7 + 6
             lower[scale_index] = initial_parameters[scale_index] - 1.2
             upper[scale_index] = initial_parameters[scale_index] + 1.2
-        for _ in range(2):
+        per_view_rmse: list[float] = []
+        for _ in range(3):
             fitted = least_squares(
                 residual,
                 initial_parameters,
                 bounds=(lower, upper),
                 method="trf",
                 x_scale="jac",
-                max_nfev=100,
-                ftol=1e-4,
-                xtol=1e-4,
-                gtol=1e-4,
+                max_nfev=_FIT_MAX_NFEV,
+                ftol=_FIT_TOLERANCE,
+                xtol=_FIT_TOLERANCE,
+                gtol=_FIT_TOLERANCE,
             )
             if not np.isfinite(fitted.x).all():
                 raise ValueError("GNM multi-view optimization returned non-finite parameters.")
@@ -507,6 +510,10 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
                 )
                 offset += 7
 
+        per_view_rmse = [
+            float(np.sqrt(np.mean(errors)))
+            for errors in squared_errors
+        ]
         rmse = float(np.sqrt(np.mean(np.concatenate(squared_errors))))
         fitted_transforms = [
             {
@@ -516,7 +523,7 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
             }
             for transform in transforms
         ]
-        return fitted_transforms, coefficients, rmse
+        return fitted_transforms, coefficients, rmse, per_view_rmse
 
     def _fit_to_face(
         self,
@@ -531,7 +538,7 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
         NDArray[np.float64],
         NDArray[np.float64],
     ]:
-        transforms, coefficients, _ = self._fit_to_face_views(
+        transforms, coefficients, _, _ = self._fit_to_face_views(
             [points], initial_identity, face_type, face_ratios
         )
         vertices = self._generate_vertices(coefficients)
@@ -583,7 +590,7 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
                 if face_landmark_views is not None
                 else [np.asarray(face_landmarks, dtype=np.float64)]
             )
-            view_transforms, fitted_identity, fit_rmse = self._fit_to_face_views(
+            view_transforms, fitted_identity, fit_rmse, per_view_rmse = self._fit_to_face_views(
                 point_views,
                 identity,
                 face_type=face_type,
@@ -611,6 +618,12 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
                 "landmark_count": len(point_views) * 478,
                 "view_count": len(point_views),
                 "identity_components": _IDENTITY_COMPONENTS_TO_FIT,
+                "per_view_rmse_mm": [
+                    round(float(value), 6)
+                    for value in per_view_rmse
+                ],
+                "max_view_rmse_mm": round(float(max(per_view_rmse)), 6),
+                "identity_regularization": _IDENTITY_REGULARIZATION,
             }
         else:
             vertices = self._generate_vertices(identity)

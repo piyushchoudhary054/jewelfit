@@ -69,6 +69,26 @@ def _vertex_image_uvs(
     return np.clip(projected, 0.0, 1.0)
 
 
+def _head_atlas_uvs(
+    vertices: NDArray[np.float64],
+    observation: FaceLandmarkObservation,
+) -> NDArray[np.float64]:
+    image_uvs = _vertex_image_uvs(vertices, observation)
+    x, y, z = vertices.T
+    front = (z > -15.0) & (np.abs(x) < 80.0)
+    spherical = np.empty_like(image_uvs)
+    spherical[:, 0] = 0.5 + np.arctan2(x, z) / (2.0 * np.pi)
+    y_min, y_max = float(y.min()), float(y.max())
+    spherical[:, 1] = (
+        (y_max - y) / max(y_max - y_min, 1e-8)
+        if y_max > y_min
+        else 0.5
+    )
+    atlas = image_uvs.copy()
+    atlas[~front] = spherical[~front]
+    return np.clip(atlas, 1e-5, 1.0 - 1e-5)
+
+
 def _feature_fill(
     texture: NDArray[np.uint8],
     landmarks: NDArray[np.float64],
@@ -127,7 +147,7 @@ def _blend_multiview_samples(
     texture: Image.Image,
     vertices: NDArray[np.float64],
     normals: NDArray[np.float64],
-    front_uvs: NDArray[np.float64],
+    atlas_uvs: NDArray[np.float64],
     observations: list[FaceLandmarkObservation],
     transforms: list[dict],
     skin_rgb: NDArray[np.uint8],
@@ -198,19 +218,19 @@ def _blend_multiview_samples(
     colors = np.rint(
         weighted_colors[sampled] / total_weights[sampled, None]
     ).clip(0, 255).astype(np.uint8)
-    uv = np.asarray(front_uvs, dtype=np.float64)[sampled]
+    uv = np.asarray(atlas_uvs, dtype=np.float64)[sampled]
     width, height = texture.size
     x = np.clip(np.rint(uv[:, 0] * (width - 1)).astype(int), 0, width - 1)
     y = np.clip(np.rint(uv[:, 1] * (height - 1)).astype(int), 0, height - 1)
     pixels = np.asarray(texture, dtype=np.uint8).copy()
     for px, py, color in zip(x, y, colors, strict=True):
-        if abs(int(px)) <= 2 and abs(int(py)) <= 2:
-            continue
         pixels[py, px] = np.rint(
             pixels[py, px].astype(np.float64) * 0.35
             + color.astype(np.float64) * 0.65
         ).clip(0, 255).astype(np.uint8)
-    return Image.fromarray(pixels, mode="RGB")
+    return Image.fromarray(pixels, mode="RGB").filter(
+        ImageFilter.GaussianBlur(radius=0.8)
+    )
 
 
 def _eyeballs_mesh(observation: FaceLandmarkObservation) -> trimesh.Trimesh:
@@ -293,8 +313,9 @@ def apply_face_texture(
     )
 
     image_uvs = _vertex_image_uvs(np.asarray(head_mesh.vertices), observation)
+    atlas_uvs = _head_atlas_uvs(np.asarray(head_mesh.vertices), observation)
     # The control landmarks establish the expected top-to-bottom photo orientation.
-    trimesh_uvs = np.column_stack((image_uvs[:, 0], 1.0 - image_uvs[:, 1]))
+    trimesh_uvs = np.column_stack((atlas_uvs[:, 0], 1.0 - atlas_uvs[:, 1]))
     trimesh_uvs = np.clip(trimesh_uvs, 1e-5, 1.0 - 1e-5)
     texture = _full_head_texture(image, landmarks, skin)
     if observations and view_transforms:
@@ -302,7 +323,7 @@ def apply_face_texture(
             texture,
             np.asarray(head_mesh.vertices),
             np.asarray(head_mesh.vertex_normals),
-            image_uvs,
+            atlas_uvs,
             observations,
             view_transforms,
             skin,

@@ -24,11 +24,19 @@ def build_hair_mesh(
     hair_length: str,
     brow_top_y: float | None = None,
     hair_rgb: list[int] | tuple[int, int, int] | None = None,
+    hair_volume_mm: float | None = None,
 ) -> trimesh.Trimesh:
     if hair_length not in {"short", "long"}:
         raise ValueError("hair_length must be 'short' or 'long'.")
     if brow_top_y is not None and not np.isfinite(brow_top_y):
         raise ValueError("brow_top_y must be finite.")
+    volume = (
+        (4.5 if hair_length == "long" else 2.5)
+        if hair_volume_mm is None
+        else float(hair_volume_mm)
+    )
+    if not np.isfinite(volume) or volume < 2.5 or volume > 6.0:
+        raise ValueError("hair_volume_mm must be finite and within 2.5-6.0 mm.")
     vertices = np.asarray(head_mesh.vertices, dtype=np.float64)
     faces = np.asarray(head_mesh.faces, dtype=np.int64)
     centers = vertices[faces].mean(axis=1)
@@ -60,7 +68,7 @@ def build_hair_mesh(
     vertex_map[used_vertices] = np.arange(len(used_vertices), dtype=np.int64)
     local_faces = vertex_map[cap_faces]
     inner_vertices = vertices[used_vertices] + normals[used_vertices] * 0.1
-    outer_vertices = vertices[used_vertices] + normals[used_vertices] * 2.5
+    outer_vertices = vertices[used_vertices] + normals[used_vertices] * volume
 
     directed_edges = np.concatenate(
         (local_faces[:, [0, 1]], local_faces[:, [1, 2]], local_faces[:, [2, 0]]),
@@ -96,6 +104,8 @@ def build_hair_mesh(
     )
     hair.fix_normals()
     hair.visual = trimesh.visual.TextureVisuals(material=_hair_material(hair_rgb))
+    hair.metadata["hair_geometry_uncertainty"] = "sampled_color_and_length_only"
+    hair.metadata["hair_volume_mm"] = volume
     return hair
 
 
@@ -118,6 +128,7 @@ def replace_scene_hairstyle(
             applied,
             brow_top_y=appearance.get("brow_top_y"),
             hair_rgb=appearance.get("hair_color_rgb"),
+            hair_volume_mm=appearance.get("hair_volume_mm"),
         ),
         node_name="hair_mesh",
         geom_name="hair_mesh",

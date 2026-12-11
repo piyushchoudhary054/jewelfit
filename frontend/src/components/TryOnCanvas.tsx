@@ -5,10 +5,16 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import type { AnchorFrame, AttachmentTarget } from "@/lib/api";
+import type { AnchorFrame, AttachmentTarget, EarAnchorsResponse } from "@/lib/api";
 
 export type MetalFinish = "yellow_gold" | "white_gold" | "rose_gold";
-export type CameraPreset = "front" | "left_ear" | "right_ear" | "three_quarter";
+export type CameraPreset =
+  | "front"
+  | "left_ear"
+  | "right_ear"
+  | "left_profile"
+  | "right_profile"
+  | "three_quarter";
 
 interface TryOnCanvasProps {
   canvasHeight?: string;
@@ -18,10 +24,17 @@ interface TryOnCanvasProps {
   earSide?: "left" | "right";
   anchorTarget?: AttachmentTarget;
   jewelryScale?: number;
+  defaultScaleMm?: number;
   metalFinish: MetalFinish;
   cameraPreset: CameraPreset;
   offsetMm: [number, number, number];
   pickLandmarkMode: boolean;
+  anchors?: EarAnchorsResponse | null;
+  neckChainAnchors?: AnchorFrame[];
+  showJewelry?: boolean;
+  showWireframe?: boolean;
+  showLandmarks?: boolean;
+  showAnchors?: boolean;
   onPickPoint?: (xyz: [number, number, number]) => void;
   onError?: (message: string) => void;
 }
@@ -58,9 +71,20 @@ function frameHeadCamera(
   const radius = bounds?.radius ?? 150;
   const frontDirection = new THREE.Vector3(0, 0, 1);
   if (preset !== "front") {
-    const side = preset === "left_ear" ? "left" : preset === "right_ear" ? "right" : earSide;
+    const side =
+      preset === "left_ear" || preset === "left_profile"
+        ? "left"
+        : preset === "right_ear" || preset === "right_profile"
+          ? "right"
+          : earSide;
     const sign = side === "left" ? -1 : 1;
-    frontDirection.set(sign * Math.sin(THREE.MathUtils.degToRad(42)), 0, Math.cos(THREE.MathUtils.degToRad(42)));
+    const angle =
+      preset === "left_profile" || preset === "right_profile" ? 90 : 42;
+    frontDirection.set(
+      sign * Math.sin(THREE.MathUtils.degToRad(angle)),
+      0,
+      Math.cos(THREE.MathUtils.degToRad(angle)),
+    );
   }
   const distance = Math.max(radius / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * 1.45, 180);
   camera.position.copy(center).add(frontDirection.multiplyScalar(distance));
@@ -83,10 +107,17 @@ export default function TryOnCanvas({
   earSide = "left",
   anchorTarget = "lobe",
   jewelryScale = 1,
+  defaultScaleMm = 10,
   metalFinish,
   cameraPreset,
   offsetMm,
   pickLandmarkMode,
+  anchors = null,
+  neckChainAnchors = [],
+  showJewelry = true,
+  showWireframe = false,
+  showLandmarks = false,
+  showAnchors = false,
   onPickPoint,
   onError,
 }: TryOnCanvasProps) {
@@ -96,11 +127,16 @@ export default function TryOnCanvas({
   const controlsRef = useRef<OrbitControls | null>(null);
   const headGroupRef = useRef<THREE.Group>(new THREE.Group());
   const jewelryGroupRef = useRef<THREE.Group>(new THREE.Group());
+  const overlayGroupRef = useRef<THREE.Group>(new THREE.Group());
+  const jewelryBaseScaleRef = useRef(1);
+  const jewelryScaleRef = useRef(jewelryScale);
+  const jewelryBoundsRef = useRef<THREE.Box3 | null>(null);
   const headBoundsRef = useRef<{ center: THREE.Vector3; radius: number } | null>(null);
   const cameraPresetRef = useRef(cameraPreset);
   const earSideRef = useRef(earSide);
   cameraPresetRef.current = cameraPreset;
   earSideRef.current = earSide;
+  jewelryScaleRef.current = jewelryScale;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -160,6 +196,7 @@ export default function TryOnCanvas({
     scene.add(rim);
 
     scene.add(headGroupRef.current);
+    scene.add(overlayGroupRef.current);
     headGroupRef.current.add(jewelryGroupRef.current);
 
     let animId = 0;
@@ -293,10 +330,17 @@ export default function TryOnCanvas({
           : applyFinish(child.material);
       });
       group.add(gltf.scene);
+      const bounds = new THREE.Box3().setFromObject(gltf.scene);
+      jewelryBoundsRef.current = bounds;
+      const size = bounds.getSize(new THREE.Vector3());
+      const measured = Math.max(size.x, size.y, size.z);
+      jewelryBaseScaleRef.current =
+        measured > 1e-6 ? defaultScaleMm / measured : 1;
+      group.scale.setScalar(jewelryBaseScaleRef.current * jewelryScaleRef.current);
     }, undefined, () => {
       onError?.("Could not load the selected jewelry model.");
     });
-  }, [jewelryGlbUrl, metalFinish, onError]);
+  }, [jewelryGlbUrl, metalFinish, defaultScaleMm, onError]);
 
   // Align jewelry to 6-DoF ear anchor + user fine-tune nudges
   useEffect(() => {
@@ -305,17 +349,83 @@ export default function TryOnCanvas({
     const [px, py, pz] = anchor.position_xyz;
     const normal = new THREE.Vector3(...anchor.normal_xyz).normalize();
     const up = new THREE.Vector3(...anchor.up_xyz).normalize();
-    if (anchorTarget === "lobe") {
-      normal.set(earSide === "left" ? -0.72 : 0.72, 0, 0.69).normalize();
-      up.set(0, 1, 0).addScaledVector(normal, -normal.y).normalize();
-    }
     const right = new THREE.Vector3().crossVectors(up, normal).normalize();
     const rotMat = new THREE.Matrix4().makeBasis(right, up, normal);
     const anchorRotation = new THREE.Quaternion().setFromRotationMatrix(rotMat);
-    group.scale.setScalar(jewelryScale);
+    const baseScale = jewelryBaseScaleRef.current * jewelryScale;
+    let scale = baseScale;
+    if (anchorTarget === "neck_chain_curve" && neckChainAnchors.length > 0) {
+      const curveWidth =
+        Math.max(...neckChainAnchors.map((frame) => frame.position_xyz[0]))
+        - Math.min(...neckChainAnchors.map((frame) => frame.position_xyz[0]));
+      const assetWidth = jewelryBoundsRef.current?.getSize(new THREE.Vector3()).x ?? 1;
+      scale *= curveWidth / Math.max(assetWidth, 1e-6);
+    }
+    if (anchorTarget === "neck_chain_curve") {
+      group.scale.set(scale, baseScale, scale);
+    } else {
+      group.scale.setScalar(scale);
+    }
     group.position.set(px + offsetMm[0], py + offsetMm[1], pz + offsetMm[2]);
     group.quaternion.copy(anchorRotation);
-  }, [anchor, anchorTarget, earSide, jewelryScale, offsetMm]);
+  }, [anchor, anchorTarget, earSide, jewelryScale, neckChainAnchors, offsetMm]);
+
+  useEffect(() => {
+    jewelryGroupRef.current.visible = showJewelry;
+  }, [showJewelry]);
+
+  useEffect(() => {
+    headGroupRef.current.traverse((child) => {
+      if (!(child instanceof THREE.Mesh)) return;
+      const materials = Array.isArray(child.material) ? child.material : [child.material];
+      materials.forEach((material) => {
+        if (material instanceof THREE.MeshStandardMaterial) {
+          material.wireframe = showWireframe;
+          material.needsUpdate = true;
+        }
+      });
+    });
+  }, [showWireframe, headGlbUrl]);
+
+  useEffect(() => {
+    const overlay = overlayGroupRef.current;
+    overlay.clear();
+    if (!showLandmarks && !showAnchors) return;
+
+    const marker = (
+      position: [number, number, number],
+      color: number,
+      radius: number,
+    ) => {
+      const sphere = new THREE.Mesh(
+        new THREE.SphereGeometry(radius, 12, 12),
+        new THREE.MeshBasicMaterial({ color, depthTest: false }),
+      );
+      sphere.position.set(...position);
+      sphere.renderOrder = 10;
+      overlay.add(sphere);
+    };
+    if (showLandmarks) {
+      for (const side of ["left", "right"] as const) {
+        for (const frame of Object.values(anchors?.ears?.[side]?.landmarks ?? {})) {
+          marker(frame.position_xyz, 0xf5c96b, 1.15);
+        }
+      }
+      for (const frame of Object.values(anchors?.nose ?? {})) {
+        marker(frame.position_xyz, 0x67e8f9, 1.15);
+      }
+    }
+    if (showAnchors) {
+      for (const side of ["left", "right"] as const) {
+        for (const frame of Object.values(anchors?.ears?.[side]?.targets ?? {})) {
+          marker(frame.position_xyz, 0xff6b6b, 1.45);
+        }
+      }
+      for (const frame of neckChainAnchors) {
+        marker(frame.position_xyz, 0xff6b6b, 1.45);
+      }
+    }
+  }, [anchors, neckChainAnchors, showLandmarks, showAnchors]);
 
   // Camera Presets
   useEffect(() => {

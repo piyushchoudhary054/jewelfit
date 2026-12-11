@@ -13,6 +13,10 @@ import numpy as np
 from scipy.spatial import cKDTree
 import trimesh
 
+from pipeline.landmarks.ear_annotation import (
+    get_active_ear_landmark_provider,
+    save_manual_annotations,
+)
 from pipeline.templates.flame_adapter import get_active_template
 
 
@@ -103,24 +107,37 @@ def _neck_chain_anchors(mesh: trimesh.Trimesh) -> list[dict]:
 def solve_ear_anchors(
     session_dir: Path,
     manual_overrides: dict | None = None,
+    delete_annotations: dict | None = None,
 ) -> dict:
-    template = get_active_template()
     reconstructed_path = session_dir / "reconstructed.glb"
-    mesh_anchor_solver = getattr(template, "ear_landmarks_for_mesh", None)
     head_mesh = None
-    if reconstructed_path.is_file() and callable(mesh_anchor_solver):
+    if reconstructed_path.is_file():
         reconstructed = trimesh.load(reconstructed_path, force="scene")
         head_mesh = reconstructed.geometry.get("head_skin")
         if head_mesh is None:
             raise ValueError(
                 f"Reconstructed avatar at {reconstructed_path} has no head_skin mesh."
             )
-        canonical = mesh_anchor_solver(head_mesh, offset_mm=0.3)
-    else:
-        canonical = template.default_ear_landmarks()
+    if manual_overrides or delete_annotations:
+        save_manual_annotations(
+            session_dir,
+            manual_overrides or {},
+            delete_annotations=delete_annotations,
+        )
+    provider = get_active_ear_landmark_provider(
+        session_dir,
+        template_factory=get_active_template,
+    )
+    canonical = (
+        provider.landmarks_for_mesh(head_mesh)
+        if head_mesh is not None
+        else provider.landmarks_for_mesh(
+            trimesh.Trimesh()
+        )
+    )
 
     solved: dict = {
-        "template_used": template.template_name,
+        "template_used": provider.provider_name,
         "units": "mm",
         "ears": {"left": {}, "right": {}},
         "nose": {},
@@ -137,9 +154,6 @@ def solve_ear_anchors(
 
     for side in ("left", "right"):
         side_src = canonical[side]
-        if manual_overrides and side in manual_overrides:
-            side_src = {**side_src, **manual_overrides[side]}
-
         landmarks_out = {}
         for lm_name, lm_data in side_src.items():
             pos = [round(float(v), 3) for v in lm_data["position_xyz"]]
@@ -160,6 +174,16 @@ def solve_ear_anchors(
                 "lobe": landmarks_out["lobe_tip"],
                 "helix": landmarks_out["helix_apex"],
                 "concha": landmarks_out["concha_center"],
+                **(
+                    {"ear_attachment": landmarks_out["ear_attachment"]}
+                    if "ear_attachment" in landmarks_out
+                    else {}
+                ),
+                **(
+                    {"helix_reference": landmarks_out["helix_reference"]}
+                    if "helix_reference" in landmarks_out
+                    else {}
+                ),
             },
         }
         if isinstance(photo_anchors, dict) and isinstance(projection, list):

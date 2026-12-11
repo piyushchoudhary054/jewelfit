@@ -77,6 +77,7 @@ class AnchorUpdateIn(BaseModel):
     right: dict | None = None
     nose: dict | None = None
     neck: dict | None = None
+    delete: dict | None = None
 
 
 class HairstyleUpdateIn(BaseModel):
