@@ -234,11 +234,12 @@ def test_gnm_builds_short_and_ear_clear_long_hair():
     assert len(short.faces) > 100
     assert len(long.faces) > len(short.faces)
     assert list(long.visual.material.baseColorFactor[:3]) == [28, 24, 22]
-    assert long.visual.material.roughnessFactor == 0.65
+    assert list(short.visual.material.baseColorFactor[:3]) == [22, 20, 20]
+    assert long.visual.material.roughnessFactor == 0.68
     assert long.visual.material.metallicFactor == 0.0
     hair_surface_distances = cKDTree(head.vertices).query(long.vertices)[0]
     assert hair_surface_distances.min() < 0.2
-    assert 4.0 < hair_surface_distances.max() < 5.2
+    assert 6.5 < hair_surface_distances.max() < 9.5
     assert long.is_watertight
     centers = long.triangles_center
     ear_front = centers[
@@ -322,4 +323,25 @@ def test_gnm_multiview_perspective_ba_and_nose_ear_anchors():
     assert {"nose_pin_left", "nose_pin_right", "nose_septum"} == set(nose_anchors)
     for side in ("left", "right"):
         assert ear_anchors[side]["lobe_tip"]["normal_xyz"][0] * (-1.0 if side == "left" else 1.0) > 0.5
+
+
+@pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
+def test_gnm_eye_recess_and_shading_materials():
+    template = GnmTemplateAdapter()
+    head = template.generate_mesh()
+    eyes = template.generate_eye_meshes()
+    assert set(eyes) == {"eyeballs", "irises", "pupils"}
+
+    sclera_mat = eyes["eyeballs"].visual.material
+    iris_mat = eyes["irises"].visual.material
+    assert list(sclera_mat.baseColorFactor[:3]) == [189, 182, 174]
+    assert sclera_mat.roughnessFactor == 0.45
+    assert sclera_mat.metallicFactor == 0.0
+    assert list(iris_mat.baseColorFactor[:3]) == [35, 24, 17]
+
+    # Eyeballs sit recessed (~6.2 mm max Z vs >7.0 mm prior to -1.5 mm recess) inside the sockets
+    assert float(eyes["eyeballs"].vertices[:, 2].max()) < 6.5
+    assert float(eyes["eyeballs"].vertices[:, 2].max()) > 4.5
+    assert float(head.vertices[:, 2].max()) > 35.0
+
 

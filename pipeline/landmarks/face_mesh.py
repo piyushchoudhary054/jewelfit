@@ -13,6 +13,74 @@ import numpy as np
 from PIL import Image
 from numpy.typing import NDArray
 
+_CANONICAL_POSE_INDICES = (152, 8, 4, 2, 33, 133, 362, 263, 61, 291)
+_CANONICAL_POSE_3D_MM = np.asarray(
+    [
+        [-0.658, -111.873, 18.942],
+        [0.057, 2.537, 18.779],
+        [0.105, -34.756, 41.745],
+        [0.043, -49.233, 27.546],
+        [-43.837, -3.119, 1.019],
+        [-18.331, -4.172, 6.142],
+        [18.403, -4.201, 6.169],
+        [43.842, -3.178, 0.948],
+        [-25.224, -72.426, 14.45],
+        [25.431, -72.378, 14.438],
+    ],
+    dtype=np.float64,
+)
+
+
+def _estimate_pnp_head_pose_deg(
+    coordinates: NDArray[np.float64],
+    width: int,
+    height: int,
+) -> tuple[float, float, float]:
+    """Estimate head yaw, pitch, and roll (deg) with +yaw for left-turned poses."""
+    try:
+        import cv2
+
+        pts_2d = coordinates[list(_CANONICAL_POSE_INDICES), :2] * np.asarray(
+            [float(width), float(height)],
+            dtype=np.float64,
+        )
+        focal = 1.05 * float(max(width, height))
+        cam_k = np.asarray(
+            [[focal, 0.0, width * 0.5], [0.0, focal, height * 0.5], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        ok, rvec, _ = cv2.solvePnP(
+            _CANONICAL_POSE_3D_MM,
+            pts_2d,
+            cam_k,
+            None,
+            flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if ok:
+            rot, _ = cv2.Rodrigues(rvec)
+            fwd = rot @ np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+            yaw_deg = float(np.degrees(np.arctan2(fwd[0], -fwd[2])))
+            pitch_deg = float(np.degrees(np.arcsin(np.clip(-fwd[1], -1.0, 1.0))))
+            left_eye = coordinates[33, :2]
+            right_eye = coordinates[263, :2]
+            roll_deg = -float(
+                np.degrees(np.arctan2(right_eye[1] - left_eye[1], right_eye[0] - left_eye[0]))
+            )
+            if np.isfinite([yaw_deg, pitch_deg, roll_deg]).all():
+                return (
+                    float(np.clip(yaw_deg, -95.0, 95.0)),
+                    float(np.clip(pitch_deg, -60.0, 60.0)),
+                    float(np.clip(roll_deg, -60.0, 60.0)),
+                )
+    except Exception:
+        pass
+    left_span = max(float(coordinates[1, 0] - coordinates[234, 0]), 1e-6)
+    right_span = max(float(coordinates[454, 0] - coordinates[1, 0]), 1e-6)
+    yaw_deg = float(
+        np.clip((left_span - right_span) / (left_span + right_span) * 90.0, -90.0, 90.0)
+    )
+    return yaw_deg, 0.0, 0.0
+
 
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
@@ -40,6 +108,8 @@ class FaceLandmarkObservation:
     view_name: str | None = None
     yaw_deg: float = 0.0
     quality_score: float = 0.0
+    pitch_deg: float = 0.0
+    roll_deg: float = 0.0
 
 
 def _face_mesh_triangles(mp: Any) -> NDArray[np.int32]:
@@ -196,13 +266,23 @@ def detect_face_observations(
             relative[:, 0] = (coordinates[:, 0] - eye_center[0]) * width * scale
             relative[:, 1] = (eye_center[1] - coordinates[:, 1]) * height * scale
             relative[:, 2] = -(coordinates[:, 2] - eye_center[2]) * width * scale
-            left_span = max(float(coordinates[1, 0] - coordinates[234, 0]), 1e-6)
-            right_span = max(float(coordinates[454, 0] - coordinates[1, 0]), 1e-6)
-            yaw_deg = float(
-                np.clip((left_span - right_span) / (left_span + right_span) * 70.0, -35.0, 35.0)
+            yaw_deg, pitch_deg, roll_deg = _estimate_pnp_head_pose_deg(
+                coordinates,
+                width,
+                height,
             )
             view_name = (view_names or {}).get(image_path.name)
-            if view_name is None and image_path.stem in {"front", "left_45", "right_45"}:
+            if view_name is None and image_path.stem in {
+                "front",
+                "left_45",
+                "right_45",
+                "left_profile",
+                "right_profile",
+                "left_ear_closeup",
+                "right_ear_closeup",
+                "nose_closeup",
+                "neck_upper_chest",
+            }:
                 view_name = image_path.stem
             observations.append(
                 FaceLandmarkObservation(
@@ -216,6 +296,8 @@ def detect_face_observations(
                     view_name=view_name,
                     yaw_deg=yaw_deg,
                     quality_score=frame_score,
+                    pitch_deg=pitch_deg,
+                    roll_deg=roll_deg,
                 )
             )
 

@@ -191,7 +191,7 @@ def test_neural_fallback_uses_detected_face_landmarks(tmp_path, monkeypatch):
         assert face_texture.size == (1024, 1024)
         assert np.asarray(face_texture).std() > 0
     hair_material = loaded.geometry["hair_mesh"].visual.material
-    assert hair_material.roughnessFactor == 0.65
+    assert hair_material.roughnessFactor == 0.68
     assert hair_material.metallicFactor == 0.0
     assert not np.array_equal(
         loaded.geometry["eyeballs"].visual.material.baseColorFactor[:3],

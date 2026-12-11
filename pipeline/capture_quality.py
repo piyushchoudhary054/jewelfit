@@ -25,12 +25,22 @@ FULL_GUIDED_VIEW_NAMES = (
     "nose_closeup",
     "neck_upper_chest",
 )
+# Unified yaw convention agreeing with face_mesh.py:
+# front ~ 0 deg, left_45 ~ +45 deg, right_45 ~ -45 deg,
+# left_profile ~ +90 deg, right_profile ~ -90 deg.
 EXPECTED_YAW_DEG = {
     "front": 0.0,
-    "left_45": -45.0,
-    "right_45": 45.0,
-    "left_profile": -90.0,
-    "right_profile": 90.0,
+    "left_45": 45.0,
+    "right_45": -45.0,
+    "left_profile": 90.0,
+    "right_profile": -90.0,
+}
+EXPECTED_YAW_RANGE_DEG = {
+    "front": (-20.0, 20.0),
+    "left_45": (25.0, 55.0),
+    "right_45": (-55.0, -25.0),
+    "left_profile": (60.0, 95.0),
+    "right_profile": (-95.0, -60.0),
 }
 FACE_EXPECTED_VIEWS = {
     "front",
@@ -111,8 +121,27 @@ def analyze_capture_quality(
                 if observation is not None
                 else None
             ),
+            "estimated_pitch_deg": (
+                round(float(observation.pitch_deg), 3)
+                if observation is not None
+                else None
+            ),
+            "estimated_roll_deg": (
+                round(float(observation.roll_deg), 3)
+                if observation is not None
+                else None
+            ),
             "expected_yaw_deg": expected_yaw,
             "yaw_error_deg": round(yaw_error, 3) if yaw_error is not None else None,
+            "pose_in_expected_range": (
+                (
+                    EXPECTED_YAW_RANGE_DEG[name][0]
+                    <= float(observation.yaw_deg)
+                    <= EXPECTED_YAW_RANGE_DEG[name][1]
+                )
+                if observation is not None and name in EXPECTED_YAW_RANGE_DEG
+                else None
+            ),
             "ear_visibility": (
                 "manual_confirmation_required"
                 if name in {"left_ear_closeup", "right_ear_closeup"}
@@ -154,8 +183,23 @@ def analyze_capture_quality(
         for name in face_views
     )
     pose_valid = all(
-        view_diagnostics[name]["yaw_error_deg"] is None
-        or view_diagnostics[name]["yaw_error_deg"] <= 25.0
+        (
+            view_diagnostics[name]["yaw_error_deg"] is None
+            or view_diagnostics[name]["yaw_error_deg"] <= 25.0
+            or bool(view_diagnostics[name]["pose_in_expected_range"])
+        )
+        and (
+            view_diagnostics[name]["pose_in_expected_range"] is None
+            or bool(view_diagnostics[name]["pose_in_expected_range"])
+        )
+        and (
+            view_diagnostics[name]["estimated_pitch_deg"] is None
+            or abs(float(view_diagnostics[name]["estimated_pitch_deg"])) <= 30.0
+        )
+        and (
+            view_diagnostics[name]["estimated_roll_deg"] is None
+            or abs(float(view_diagnostics[name]["estimated_roll_deg"])) <= 25.0
+        )
         for name in face_views
     )
     quality_pass = (

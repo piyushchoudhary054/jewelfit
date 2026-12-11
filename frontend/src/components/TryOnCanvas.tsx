@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
@@ -131,6 +131,7 @@ export default function TryOnCanvas({
   const jewelryBaseScaleRef = useRef(1);
   const jewelryScaleRef = useRef(jewelryScale);
   const jewelryBoundsRef = useRef<THREE.Box3 | null>(null);
+  const [jewelryLoadTick, setJewelryLoadTick] = useState(0);
   const headBoundsRef = useRef<{ center: THREE.Vector3; radius: number } | null>(null);
   const cameraPresetRef = useRef(cameraPreset);
   const earSideRef = useRef(earSide);
@@ -246,12 +247,33 @@ export default function TryOnCanvas({
       gltf.scene.traverse((child) => {
         if (!(child instanceof THREE.Mesh)) return;
         child.geometry.computeVertexNormals();
+        const meshName = child.name.toLowerCase();
         const materials = Array.isArray(child.material) ? child.material : [child.material];
         materials.forEach((material) => {
           if (material instanceof THREE.MeshStandardMaterial) {
+            const matName = material.name.toLowerCase();
             if (material.map) {
               material.map.colorSpace = THREE.SRGBColorSpace;
               material.map.needsUpdate = true;
+            }
+            if (
+              meshName.includes("hair")
+              || matName.includes("hair")
+              || meshName.includes("eyeball")
+              || matName.includes("eyeball")
+              || meshName.includes("sclera")
+              || meshName.includes("iris")
+              || meshName.includes("pupil")
+            ) {
+              material.envMapIntensity = 0.14;
+              if (meshName.includes("hair") || matName.includes("hair")) {
+                material.roughness = 0.68;
+                material.metalness = 0.0;
+              }
+              if (meshName.includes("eyeball") || matName.includes("eyeball")) {
+                material.roughness = 0.45;
+                material.metalness = 0.0;
+              }
             }
             material.flatShading = false;
             material.needsUpdate = true;
@@ -336,24 +358,24 @@ export default function TryOnCanvas({
       const measured = Math.max(size.x, size.y, size.z);
       jewelryBaseScaleRef.current =
         measured > 1e-6 ? defaultScaleMm / measured : 1;
-      group.scale.setScalar(jewelryBaseScaleRef.current * jewelryScaleRef.current);
+      setJewelryLoadTick((tick) => tick + 1);
     }, undefined, () => {
       onError?.("Could not load the selected jewelry model.");
     });
   }, [jewelryGlbUrl, metalFinish, defaultScaleMm, onError]);
 
-  // Align jewelry to 6-DoF ear anchor + user fine-tune nudges
+  // Align jewelry using category-specific surface attachment strategies + user fine-tune nudges
   useEffect(() => {
     const group = jewelryGroupRef.current;
     if (!anchor) return;
     const [px, py, pz] = anchor.position_xyz;
     const normal = new THREE.Vector3(...anchor.normal_xyz).normalize();
-    const up = new THREE.Vector3(...anchor.up_xyz).normalize();
-    const right = new THREE.Vector3().crossVectors(up, normal).normalize();
-    const rotMat = new THREE.Matrix4().makeBasis(right, up, normal);
-    const anchorRotation = new THREE.Quaternion().setFromRotationMatrix(rotMat);
+    const rawUp = new THREE.Vector3(...anchor.up_xyz).normalize();
     const baseScale = jewelryBaseScaleRef.current * jewelryScale;
-    let scale = baseScale;
+    const bounds = jewelryBoundsRef.current;
+    const assetSize = bounds?.getSize(new THREE.Vector3()) ?? new THREE.Vector3(10, 10, 4);
+
+    // 1. Necklaces & Pendants: drape symmetrically along neckChainAnchors collar curve
     if (anchorTarget === "neck_chain_curve" && neckChainAnchors.length > 0) {
       const xs = neckChainAnchors.map((frame) => frame.position_xyz[0]);
       const ys = neckChainAnchors.map((frame) => frame.position_xyz[1]);
@@ -363,19 +385,90 @@ export default function TryOnCanvas({
       const centerX = (Math.max(...xs) + Math.min(...xs)) * 0.5;
       const centerY = ys.reduce((acc, val) => acc + val, 0) / ys.length;
       const centerZ = (Math.max(...zs) + Math.min(...zs)) * 0.5;
-      const assetSize = jewelryBoundsRef.current?.getSize(new THREE.Vector3()) ?? new THREE.Vector3(1, 1, 1);
-      const scaleX = baseScale * (curveWidth * 1.18) / Math.max(assetSize.x, 1e-6);
-      const scaleY = baseScale * (curveDepth * 1.25) / Math.max(assetSize.y, 1e-6);
-      group.scale.set(scaleX, Math.max(scaleX * 0.85, scaleY), baseScale);
-      group.position.set(centerX + offsetMm[0], centerY + offsetMm[1], centerZ + offsetMm[2]);
-      // Tilt the XY necklace loop backward around X so it wraps cleanly around the neck collar.
-      group.quaternion.setFromEuler(new THREE.Euler(-THREE.MathUtils.degToRad(68), 0, 0));
+
+      // Chain ring spans from front throat (~maxY - 53.2) to nape (maxY); ignore lower pendant drop when sizing collar loop
+      const maxLocalY = bounds?.max.y ?? 42.61;
+      const localRingDepth = Math.min(assetSize.y, 53.22);
+      const ringCenterLocalY = maxLocalY - localRingDepth * 0.5;
+      const scaleX = jewelryScale * (curveWidth * 1.08) / Math.max(assetSize.x, 1e-6);
+      const scaleY = jewelryScale * (curveDepth * 1.08) / Math.max(localRingDepth, 1e-6);
+      const rxRad = -THREE.MathUtils.degToRad(78);
+      group.scale.set(scaleX, scaleY, scaleX);
+      group.quaternion.setFromEuler(new THREE.Euler(rxRad, 0, 0));
+
+      // Compensate for local ringCenterLocalY rotation so ring center lands directly on neckChainAnchors centroid
+      const rotatedOffsetY = ringCenterLocalY * scaleY * Math.cos(rxRad);
+      const rotatedOffsetZ = ringCenterLocalY * scaleY * Math.sin(rxRad);
+      group.position.set(
+        centerX + offsetMm[0] - rotatedOffsetY * 0.0,
+        centerY + offsetMm[1] + 2.0 - rotatedOffsetY,
+        centerZ + offsetMm[2] + 3.0 - rotatedOffsetZ,
+      );
       return;
     }
-    group.scale.setScalar(scale);
-    group.position.set(px + offsetMm[0], py + offsetMm[1], pz + offsetMm[2]);
-    group.quaternion.copy(anchorRotation);
-  }, [anchor, anchorTarget, earSide, jewelryScale, neckChainAnchors, offsetMm]);
+
+    // 2. Nose Rings (septum/nath): hang hoop downward/outward so upper ring clasp meets piercing
+    if (anchorTarget === "nose_septum") {
+      const right = new THREE.Vector3().crossVectors(rawUp, normal).normalize();
+      const orthoUp = new THREE.Vector3().crossVectors(normal, right).normalize();
+      const rotMat = new THREE.Matrix4().makeBasis(right, orthoUp, normal);
+      group.scale.setScalar(baseScale);
+      group.quaternion.setFromRotationMatrix(rotMat);
+
+      const topOffsetMm = Math.max(bounds?.max.y ?? 5.5, 0) * baseScale * 0.62;
+      const pushOutMm = 0.6 + Math.max(bounds?.max.z ?? 1.5, 0) * baseScale * 0.25;
+      const placed = new THREE.Vector3(px, py, pz)
+        .addScaledVector(orthoUp, -topOffsetMm)
+        .addScaledVector(normal, pushOutMm);
+      group.position.set(
+        placed.x + offsetMm[0],
+        placed.y + offsetMm[1],
+        placed.z + offsetMm[2],
+      );
+      return;
+    }
+
+    // 3. Nose Pins: seat bezel cleanly proud of nostril ala surface while stem stays inside
+    if (anchorTarget === "nose_pin_left" || anchorTarget === "nose_pin_right") {
+      const right = new THREE.Vector3().crossVectors(rawUp, normal).normalize();
+      const orthoUp = new THREE.Vector3().crossVectors(normal, right).normalize();
+      const rotMat = new THREE.Matrix4().makeBasis(right, orthoUp, normal);
+      group.scale.setScalar(baseScale);
+      group.quaternion.setFromRotationMatrix(rotMat);
+
+      const placed = new THREE.Vector3(px, py, pz).addScaledVector(normal, 0.55);
+      group.position.set(
+        placed.x + offsetMm[0],
+        placed.y + offsetMm[1],
+        placed.z + offsetMm[2],
+      );
+      return;
+    }
+
+    // 4. Earrings (lobe, helix): gravity-stabilized vertical axis for hanging drops
+    const gravityUp = new THREE.Vector3(0, 1, 0);
+    const chosenUp = anchorTarget === "lobe"
+      ? rawUp.clone().lerp(gravityUp, 0.72).normalize()
+      : rawUp.clone();
+    const right = new THREE.Vector3().crossVectors(chosenUp, normal);
+    if (right.lengthSq() < 1e-6) {
+      right.set(1, 0, 0);
+    }
+    right.normalize();
+    const orthoUp = new THREE.Vector3().crossVectors(normal, right).normalize();
+    const rotMat = new THREE.Matrix4().makeBasis(right, orthoUp, normal);
+    group.scale.setScalar(baseScale);
+    group.quaternion.setFromRotationMatrix(rotMat);
+
+    // Keep decorative bell/stud clear of outer ear skin while post stays anchored
+    const outwardClearanceMm = anchorTarget === "helix" ? 0.55 : 0.45;
+    const placed = new THREE.Vector3(px, py, pz).addScaledVector(normal, outwardClearanceMm);
+    group.position.set(
+      placed.x + offsetMm[0],
+      placed.y + offsetMm[1],
+      placed.z + offsetMm[2],
+    );
+  }, [anchor, anchorTarget, earSide, jewelryScale, neckChainAnchors, offsetMm, jewelryLoadTick]);
 
   useEffect(() => {
     jewelryGroupRef.current.visible = showJewelry;
@@ -397,7 +490,9 @@ export default function TryOnCanvas({
   useEffect(() => {
     const overlay = overlayGroupRef.current;
     overlay.clear();
-    if (!showLandmarks && !showAnchors) return;
+    const displayLandmarks = showLandmarks || pickLandmarkMode;
+    const displayAnchors = showAnchors || pickLandmarkMode;
+    if (!displayLandmarks && !displayAnchors) return;
 
     const marker = (
       position: [number, number, number],
@@ -412,7 +507,7 @@ export default function TryOnCanvas({
       sphere.renderOrder = 10;
       overlay.add(sphere);
     };
-    if (showLandmarks) {
+    if (displayLandmarks) {
       for (const side of ["left", "right"] as const) {
         for (const frame of Object.values(anchors?.ears?.[side]?.landmarks ?? {})) {
           marker(frame.position_xyz, 0xf5c96b, 1.15);
@@ -422,7 +517,7 @@ export default function TryOnCanvas({
         marker(frame.position_xyz, 0x67e8f9, 1.15);
       }
     }
-    if (showAnchors) {
+    if (displayAnchors) {
       for (const side of ["left", "right"] as const) {
         for (const frame of Object.values(anchors?.ears?.[side]?.targets ?? {})) {
           marker(frame.position_xyz, 0xff6b6b, 1.45);
@@ -432,7 +527,7 @@ export default function TryOnCanvas({
         marker(frame.position_xyz, 0xff6b6b, 1.45);
       }
     }
-  }, [anchors, neckChainAnchors, showLandmarks, showAnchors]);
+  }, [anchors, neckChainAnchors, showLandmarks, showAnchors, pickLandmarkMode]);
 
   // Camera Presets
   useEffect(() => {

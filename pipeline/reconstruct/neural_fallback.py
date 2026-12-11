@@ -195,6 +195,8 @@ class NeuralFallbackBackend(ReconstructionBackend):
 
         texture_path = session_dir / "face_texture.png"
         bake_metrics: dict = {}
+        local_reg_diag: dict = {}
+        registered_closeups: list[tuple[str, Path, dict]] = []
         if face_observation is not None:
             scene = apply_face_texture(
                 mesh,
@@ -207,24 +209,75 @@ class NeuralFallbackBackend(ReconstructionBackend):
                 view_cameras=getattr(template, "last_view_cameras", []),
                 hair_rgb=appearance["hair_color_rgb"],
                 brow_top_y=appearance.get("brow_top_y"),
-                has_neck_closeup=("neck_upper_chest" in view_names.values()),
+                has_neck_closeup=False,
                 bake_metrics_out=bake_metrics,
             )
+            from pipeline.reconstruct.local_registration import (
+                CLOSEUP_VIEW_NAMES,
+                run_local_closeup_registration,
+            )
+
+            has_supplied_closeups = any(
+                (view_names.get(vf.name) or vf.stem) in CLOSEUP_VIEW_NAMES
+                for vf in view_files
+            )
+            with Image.open(texture_path) as base_tex_img:
+                ref_tex = base_tex_img.convert("RGB") if has_supplied_closeups else None
+            local_reg_diag, registered_closeups = run_local_closeup_registration(
+                view_files,
+                view_names,
+                mesh,
+                template=template,
+                ref_texture=ref_tex,
+            )
+            if registered_closeups:
+                has_reg_neck = any(item[0] == "neck_upper_chest" for item in registered_closeups)
+                scene = apply_face_texture(
+                    mesh,
+                    face_observation,
+                    skin_rgb=appearance["skin_rgb"],
+                    include_eyeballs=not has_gnm_eyes,
+                    texture_path=texture_path,
+                    observations=fit_observations,
+                    view_transforms=getattr(template, "last_view_transforms", []),
+                    view_cameras=getattr(template, "last_view_cameras", []),
+                    hair_rgb=appearance["hair_color_rgb"],
+                    brow_top_y=appearance.get("brow_top_y"),
+                    has_neck_closeup=has_reg_neck,
+                    bake_metrics_out=bake_metrics,
+                    local_closeup_views=registered_closeups,
+                )
         else:
+            from pipeline.reconstruct.local_registration import run_local_closeup_registration
+
+            local_reg_diag, registered_closeups = run_local_closeup_registration(
+                (),
+                {},
+                mesh,
+                template=template,
+            )
             scene = apply_skin_material(mesh, appearance["skin_rgb"])
             Image.new("RGB", (1024, 1024), tuple(appearance["skin_rgb"])).save(
                 texture_path,
                 format="PNG",
             )
+        capture_quality["local_registration"] = local_reg_diag
+        (session_dir / "capture_quality.json").write_text(
+            json.dumps(capture_quality, indent=2),
+            encoding="utf-8",
+        )
         if has_gnm_eyes:
             for eye_name, eye_mesh in generate_eye_meshes().items():
                 scene.add_geometry(eye_mesh, node_name=eye_name, geom_name=eye_name)
+        raw_hair_rgb = list(appearance.get("hair_color_rgb") or [22, 20, 20])
+        # Anchor natural dark/black hair to #161414 so highlight washout never makes black hair look pale grey
+        hair_rgb = [22, 20, 20] if max(raw_hair_rgb) <= 50 and (max(raw_hair_rgb) - min(raw_hair_rgb)) <= 12 else raw_hair_rgb
         hair_mesh = build_hair_mesh(
             mesh,
             appearance["hair_length"],
             brow_top_y=appearance.get("brow_top_y"),
-            hair_rgb=appearance["hair_color_rgb"],
-            hair_volume_mm=4.5 if appearance["hair_length"] == "long" else 2.5,
+            hair_rgb=hair_rgb,
+            hair_volume_mm=8.0,
             hairline_above_brow_mm=appearance.get("hairline_above_brow_mm"),
         )
         scene.add_geometry(hair_mesh, node_name="hair_mesh", geom_name="hair_mesh")
@@ -286,6 +339,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
             "scale_confidence": round(min(1.0, eye_distance_px / 80.0), 4),
             "ear_visibility_confidence": round(ear_confidence, 4),
             "capture_quality": capture_quality,
+            "local_registration": local_reg_diag,
         }
         return ReconstructionResult(
             mesh_glb_path=str(out_glb),

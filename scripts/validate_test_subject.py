@@ -94,6 +94,7 @@ def validate(input_dir: Path, output_dir: Path, max_image_size: int = 1024) -> d
             "size": list(texture_array.shape[:2]),
             "pixel_stddev": round(float(texture_array.std()), 4),
         },
+        "local_registration": result.metrics.get("local_registration", {}),
         "anchors": {
             "surface_error": anchor_errors,
             "surface_error_pass_under_1_mm": anchor_errors["max_error_mm"] < 1.0,

@@ -914,11 +914,13 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
             vertices = scale * vertices @ rotation + translation
         else:
             vertices = vertices * scale + translation
+        # Recess eyeballs 1.5 mm into the eye sockets (-Z in canonical eye-centered frame)
+        vertices[:, 2] -= 1.5
         triangles = np.asarray(self._model["triangles"], dtype=np.int64)
         materials = {
-            "scleras": ("eyeballs", [248, 241, 228, 255], 0.32),
-            "irises": ("irises", [100, 67, 43, 255], 0.28),
-            "pupils": ("pupils", [28, 21, 17, 255], 0.2),
+            "scleras": ("eyeballs", [189, 182, 174, 255], 0.45),
+            "irises": ("irises", [35, 24, 17, 255], 0.28),
+            "pupils": ("pupils", [18, 13, 10, 255], 0.2),
         }
         geometries: dict[str, trimesh.Trimesh] = {}
         for group_name, (geometry_name, color, roughness) in materials.items():
