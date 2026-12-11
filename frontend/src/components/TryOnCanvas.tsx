@@ -174,7 +174,7 @@ export default function TryOnCanvas({
     renderer.domElement.style.height = "100%";
     renderer.setSize(width, height, false);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.05;
+    renderer.toneMappingExposure = 0.92;
     container.appendChild(renderer.domElement);
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
@@ -267,6 +267,13 @@ export default function TryOnCanvas({
             if (material.map) {
               material.map.colorSpace = THREE.SRGBColorSpace;
               material.map.needsUpdate = true;
+            }
+            if (
+              meshName.includes("head_skin")
+              || matName.includes("head_skin")
+            ) {
+              material.envMapIntensity = 0.15;
+              material.roughness = 0.82;
             }
             if (
               meshName.includes("hair")

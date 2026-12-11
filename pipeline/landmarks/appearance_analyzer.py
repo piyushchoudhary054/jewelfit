@@ -13,7 +13,7 @@ from pipeline.landmarks.face_mesh import FaceLandmarkObservation
 
 
 _DEFAULT_SKIN = [184, 137, 112]
-_DEFAULT_HAIR = [48, 34, 27]
+_DEFAULT_HAIR = [22, 20, 20]
 
 
 def _hex(rgb: list[int]) -> str:
@@ -138,19 +138,29 @@ def _sample_hair_and_length(
     crown_x0 = max(0, int(center_x - face_width * 0.23))
     crown_x1 = min(width, int(center_x + face_width * 0.23))
     crown = pixels[crown_y0:crown_y1, crown_x0:crown_x1].reshape(-1, 3)
+    skin_luminance = float(
+        skin_rgb @ np.asarray([0.2126, 0.7152, 0.0722])
+    )
     if len(crown):
         luminance = crown @ np.asarray([0.2126, 0.7152, 0.0722])
-        hair_pixels = crown[(luminance > 10.0) & (luminance < 238.0)]
+        hair_pixels = crown[
+            (luminance > 10.0)
+            & (luminance < min(185.0, max(skin_luminance * 0.82, 86.0)))
+        ]
         if not len(hair_pixels):
             hair_pixels = crown
         hair_rgb = np.rint(np.median(hair_pixels, axis=0)).clip(0, 255).astype(np.uint8)
     else:
         hair_rgb = np.asarray(_DEFAULT_HAIR, dtype=np.uint8)
 
-    skin_luminance = float(skin_rgb @ np.asarray([0.2126, 0.7152, 0.0722]))
     hair_luminance = float(hair_rgb @ np.asarray([0.2126, 0.7152, 0.0722]))
-    if hair_luminance > max(skin_luminance * 1.35, 205.0):
+    if hair_luminance > max(skin_luminance * 0.82, 86.0):
         hair_rgb = np.asarray(_DEFAULT_HAIR, dtype=np.uint8)
+        hair_luminance = float(hair_rgb @ np.asarray([0.2126, 0.7152, 0.0722]))
+    if hair_luminance > 86.0:
+        hair_rgb = np.rint(
+            hair_rgb.astype(np.float64) * 86.0 / max(hair_luminance, 1e-6)
+        ).clip(0, 255).astype(np.uint8)
         hair_luminance = float(hair_rgb @ np.asarray([0.2126, 0.7152, 0.0722]))
     side_spans: list[float] = []
     for landmark_index, sign in ((234, -1.0), (454, 1.0)):

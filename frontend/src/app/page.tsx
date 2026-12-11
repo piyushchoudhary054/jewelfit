@@ -760,6 +760,21 @@ export default function StudioPage() {
     }
   };
 
+  useEffect(() => {
+    if (!sessionId || !selectedAsset) return;
+    void handleRenderTryOn();
+  }, [
+    sessionId,
+    selectedAsset?.id,
+    target,
+    earSide,
+    metalFinish,
+    jewelrySize,
+    bodyTemplate,
+    cloudConsent,
+    maskCenterUv,
+  ]);
+
   const orderedJewelryAssets = [...jewelryAssets].sort((a, b) => {
     const order = [
       "Royal Jhumka",
@@ -826,7 +841,7 @@ export default function StudioPage() {
         width: 210,
         height: 240,
         minHeight: 0,
-        overflow: "hidden",
+        overflow: "visible",
         boxSizing: "border-box",
         background: "#F4F1EC",
         padding: 8,
@@ -962,7 +977,7 @@ export default function StudioPage() {
             width: "100%",
             height: "100%",
             minHeight: 0,
-            overflow: "hidden",
+            overflow: "visible",
             borderRadius: 16,
             border: "1px solid #2d323d",
             background: "#F4F1EC",

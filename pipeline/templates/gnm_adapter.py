@@ -914,7 +914,7 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
         if head_mesh is None:
             head_mesh = self.generate_mesh()
         bounds = np.asarray(head_mesh.bounds, dtype=np.float64)
-        top_y = float(bounds[0, 1] + 10.0)
+        top_y = float(bounds[0, 1] + 1.0)
         if body == "male":
             widths = (72.0, 104.0, 132.0, 118.0, 108.0)
             depths = (42.0, 54.0, 58.0, 54.0, 50.0)
@@ -962,12 +962,40 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
                 quad_array[:, [0, 2, 3]],
             )
         )
+        top_center_index = len(vertices)
+        bottom_center_index = top_center_index + 1
+        vertices = np.vstack(
+            (
+                vertices,
+                np.asarray([0.0, top_y, 0.0], dtype=np.float64),
+                np.asarray([0.0, y_values[-1], 0.0], dtype=np.float64),
+            )
+        )
+        top_caps = np.asarray(
+            [
+                [top_center_index, segment, (segment + 1) % segment_count]
+                for segment in range(segment_count)
+            ],
+            dtype=np.int64,
+        )
+        bottom_start = (len(ring_vertices) - 1) * segment_count
+        bottom_caps = np.asarray(
+            [
+                [
+                    bottom_center_index,
+                    bottom_start + (segment + 1) % segment_count,
+                    bottom_start + segment,
+                ]
+                for segment in range(segment_count)
+            ],
+            dtype=np.int64,
+        )
+        triangular_faces = np.vstack((triangular_faces, top_caps, bottom_caps))
         bust = trimesh.Trimesh(
             vertices=vertices,
             faces=triangular_faces,
             process=False,
         )
-        bust.fix_normals()
         bust.visual = trimesh.visual.TextureVisuals(
             material=trimesh.visual.material.PBRMaterial(
                 name="studio_bust",
@@ -977,29 +1005,7 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
             )
         )
 
-        collar = trimesh.creation.torus(
-            major_radius=55.0,
-            minor_radius=5.5,
-            major_sections=48,
-            minor_sections=8,
-        )
-        collar.apply_transform(
-            trimesh.transformations.rotation_matrix(np.pi * 0.5, [1.0, 0.0, 0.0])
-        )
-        collar.apply_scale([1.0, 0.72, 1.0])
-        collar.apply_translation([0.0, top_y + 2.0, 0.0])
-        collar.visual = trimesh.visual.TextureVisuals(
-            material=trimesh.visual.material.PBRMaterial(
-                name="studio_shirt_collar",
-                baseColorFactor=[*outfit_rgb, 255],
-                metallicFactor=0.0,
-                roughnessFactor=0.76,
-            )
-        )
-        return {
-            "studio_bust": bust,
-            "studio_shirt_collar": collar,
-        }
+        return {"studio_bust": bust}
 
     def generate_eye_meshes(self) -> dict[str, trimesh.Trimesh]:
         if self._last_transform is None:

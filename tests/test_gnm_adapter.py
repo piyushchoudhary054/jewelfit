@@ -265,8 +265,8 @@ def test_gnm_builds_male_and_female_studio_busts():
     male = template.generate_studio_bust("male", head_mesh=head)
     female = template.generate_studio_bust("female", head_mesh=head)
 
-    assert {"studio_bust", "studio_shirt_collar"} <= set(male)
-    assert {"studio_bust", "studio_shirt_collar"} <= set(female)
+    assert set(male) == {"studio_bust"}
+    assert set(female) == {"studio_bust"}
     assert male["studio_bust"].bounds[1, 0] > female["studio_bust"].bounds[1, 0]
     assert np.allclose(
         male["studio_bust"].visual.material.baseColorFactor[:3],
