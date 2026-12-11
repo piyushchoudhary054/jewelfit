@@ -8,8 +8,11 @@ import type { MetalFinish } from "@/components/TryOnCanvas";
 
 const METAL_COLORS: Record<MetalFinish, number> = {
   yellow_gold: 0xf5c96b,
+  "22k_yellow_gold": 0xfcca52,
+  "18k_yellow_gold": 0xf5c96b,
   white_gold: 0xe8edf2,
   rose_gold: 0xe8a598,
+  "18k_rose_gold": 0xe8a598,
 };
 
 let thumbnailRenderer: THREE.WebGLRenderer | null = null;

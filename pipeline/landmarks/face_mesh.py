@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 import os
 from typing import Any
@@ -88,6 +89,7 @@ MODEL_URL = (
 )
 MODEL_PATH = Path(__file__).resolve().parents[2] / "models" / "face_landmarker.task"
 MAX_MODEL_BYTES = 50 * 1024 * 1024
+DETECTION_MAX_DIM = 320
 
 FACE_OVAL_INDICES = (
     10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365,
@@ -163,10 +165,10 @@ def _face_mesh_triangles(mp: Any) -> NDArray[np.int32]:
     return np.asarray(triangles, dtype=np.int32)
 
 
+@lru_cache(maxsize=4)
 def ensure_face_landmarker_model(model_path: Path = MODEL_PATH) -> Path:
     if model_path.is_file() and model_path.stat().st_size:
         return model_path
-
     model_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = model_path.with_name(f"{model_path.name}.{uuid.uuid4().hex}.download")
     try:
@@ -192,6 +194,18 @@ def ensure_face_landmarker_model(model_path: Path = MODEL_PATH) -> Path:
     return model_path
 
 
+@lru_cache(maxsize=4)
+def _cached_face_landmarker(model_path: Path) -> Any:
+    import mediapipe as mp
+
+    options = mp.tasks.vision.FaceLandmarkerOptions(
+        base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
+        running_mode=mp.tasks.vision.RunningMode.IMAGE,
+        num_faces=1,
+    )
+    return mp.tasks.vision.FaceLandmarker.create_from_options(options)
+
+
 def detect_face_observations(
     image_paths: list[Path],
     model_path: Path = MODEL_PATH,
@@ -207,18 +221,26 @@ def detect_face_observations(
         raise RuntimeError("MediaPipe is required for real-face reconstruction.") from exc
 
     local_model = ensure_face_landmarker_model(model_path)
-    options = mp.tasks.vision.FaceLandmarkerOptions(
-        base_options=mp.tasks.BaseOptions(model_asset_path=str(local_model)),
-        running_mode=mp.tasks.vision.RunningMode.IMAGE,
-        num_faces=1,
-    )
     triangles = _face_mesh_triangles(mp)
+    landmarker = _cached_face_landmarker(local_model)
 
     observations: list[FaceLandmarkObservation] = []
-    with mp.tasks.vision.FaceLandmarker.create_from_options(options) as landmarker:
-        for image_path in image_paths:
+    for image_path in image_paths:
             with Image.open(image_path) as image:
                 rgb = np.asarray(image.convert("RGB"))
+            detect_scale = min(
+                1.0,
+                DETECTION_MAX_DIM / max(rgb.shape[:2]),
+            )
+            if detect_scale < 1.0:
+                detect_height = max(1, round(rgb.shape[0] * detect_scale))
+                detect_width = max(1, round(rgb.shape[1] * detect_scale))
+                rgb = np.asarray(
+                    Image.fromarray(rgb).resize(
+                        (detect_width, detect_height),
+                        Image.Resampling.BILINEAR,
+                    )
+                )
             gray = rgb.astype(np.float32).mean(axis=2)
             laplacian = (
                 np.roll(gray, 1, axis=0)

@@ -95,6 +95,28 @@ export interface JewelryAsset {
   anchor_target: AttachmentTarget;
 }
 
+export interface TryOnRenderRequest {
+  jewelry_id: string;
+  slot: "left_ear" | "right_ear" | "nose_pin" | "nose_ring" | "neck_chain";
+  metal_finish: string;
+  size_scale: number;
+  cloud_consent: boolean;
+  mask_center_uv?: [number, number] | null;
+}
+
+export interface TryOnRenderResponse {
+  status: "cached" | "generated" | "fallback";
+  cache_hit: boolean;
+  image_url: string | null;
+  fallback: boolean;
+  fallback_reason: string | null;
+  mask_url?: string | null;
+  jewel_ref_url?: string | null;
+  head_pose?: Record<string, number> | null;
+  mask_meta?: Record<string, unknown> | null;
+  model?: string | null;
+}
+
 export interface AppearanceProfile {
   face_type: "oval" | "round" | "square" | "heart" | "oblong";
   face_ratios: Record<string, number>;
@@ -221,6 +243,22 @@ export async function deleteSessionAnnotation(
 
 export async function getSessionAppearance(sessionId: string): Promise<AppearanceProfile> {
   const response = await fetch(`${API_BASE}/api/v1/sessions/${sessionId}/appearance`);
+  if (!response.ok) throw await responseError(response);
+  return response.json();
+}
+
+export async function renderPhotorealisticTryOn(
+  sessionId: string,
+  request: TryOnRenderRequest,
+): Promise<TryOnRenderResponse> {
+  const response = await fetch(
+    `${API_BASE}/api/v1/sessions/${sessionId}/tryon-render`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    },
+  );
   if (!response.ok) throw await responseError(response);
   return response.json();
 }

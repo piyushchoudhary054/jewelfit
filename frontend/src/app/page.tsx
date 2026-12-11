@@ -21,6 +21,7 @@ import {
   getSavedAvatars,
   JewelryAsset,
   ReconstructionJob,
+  renderPhotorealisticTryOn,
   SavedAvatar,
   updateSessionHairstyle,
   uploadScan,
@@ -49,6 +50,20 @@ const GUIDED_VIEW_YAW: Record<GuidedView, number> = {
   nose_closeup: 0,
   neck_upper_chest: 0,
 };
+
+type StudioMode = "on_me" | "before_after" | "3d_fit";
+
+function tryOnSlotForTarget(
+  target: AttachmentTarget,
+  earSide: "left" | "right",
+): "left_ear" | "right_ear" | "nose_pin" | "nose_ring" | "neck_chain" {
+  if (target === "lobe" || target === "helix") {
+    return earSide === "left" ? "left_ear" : "right_ear";
+  }
+  if (target === "nose_septum") return "nose_ring";
+  if (target.startsWith("nose_")) return "nose_pin";
+  return "neck_chain";
+}
 
 async function waitForReconstruction(
   jobId: string,
@@ -99,6 +114,12 @@ export default function StudioPage() {
   const [capturedViews, setCapturedViews] = useState<Partial<Record<GuidedView, File>>>({});
   const [activeGuidedView, setActiveGuidedView] = useState<GuidedView>("front");
   const [consent, setConsent] = useState(false);
+  const [cloudConsent, setCloudConsent] = useState(false);
+  const [studioMode, setStudioMode] = useState<StudioMode>("on_me");
+  const [tryOnImageUrl, setTryOnImageUrl] = useState<string | null>(null);
+  const [tryOnStatus, setTryOnStatus] = useState("");
+  const [maskCenterUv, setMaskCenterUv] = useState<[number, number] | null>(null);
+  const [placementDragging, setPlacementDragging] = useState(false);
   const [jobStatus, setJobStatus] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
   const [cameraActive, setCameraActive] = useState(false);
@@ -113,6 +134,7 @@ export default function StudioPage() {
   const [jewelrySize, setJewelrySize] = useState(1);
   const [modelExpanded, setModelExpanded] = useState(false);
   const [savedAvatars, setSavedAvatars] = useState<SavedAvatar[]>([]);
+  const photoImageRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
     return () => {
@@ -292,6 +314,10 @@ export default function StudioPage() {
     setHeadGlbUrl(null);
     setAnchors(null);
     setAppearance(null);
+    setTryOnImageUrl(null);
+    setTryOnStatus("");
+    setMaskCenterUv(null);
+    setStudioMode("on_me");
     setPickLandmarkMode(false);
   };
 
@@ -622,6 +648,73 @@ export default function StudioPage() {
       ? anchors?.nose?.[target] ?? null
       : anchors?.neck?.neck_chain_curve?.[6] ?? null;
   const selectedAsset = jewelryAssets.find((asset) => asset.id === selectedAssetId) ?? null;
+  const handlePhotoPlacement = (event: React.PointerEvent<HTMLDivElement>) => {
+    const image = photoImageRef.current;
+    if (!image || !image.naturalWidth || !image.naturalHeight) return;
+    const rect = image.getBoundingClientRect();
+    const scale = Math.min(
+      rect.width / image.naturalWidth,
+      rect.height / image.naturalHeight,
+    );
+    const contentWidth = image.naturalWidth * scale;
+    const contentHeight = image.naturalHeight * scale;
+    const offsetX = (rect.width - contentWidth) * 0.5;
+    const offsetY = (rect.height - contentHeight) * 0.5;
+    const u = (event.clientX - rect.left - offsetX) / contentWidth;
+    const v = (event.clientY - rect.top - offsetY) / contentHeight;
+    setMaskCenterUv([
+      Math.min(1, Math.max(0, u)),
+      Math.min(1, Math.max(0, v)),
+    ]);
+  };
+
+  const handleRenderTryOn = async () => {
+    if (!sessionId || !selectedAsset) {
+      setTryOnStatus("Upload/reconstruct a photo and select jewellery first.");
+      return;
+    }
+    setLoading(true);
+    setTryOnStatus("Preparing anatomical mask and angle-matched jewellery reference...");
+    setErrorMessage("");
+    try {
+      const result = await renderPhotorealisticTryOn(sessionId, {
+        jewelry_id: selectedAsset.id,
+        slot: tryOnSlotForTarget(target, earSide),
+        metal_finish: metalFinish,
+        size_scale: jewelrySize,
+        cloud_consent: cloudConsent,
+        mask_center_uv: maskCenterUv,
+      });
+      if (result.fallback || !result.image_url) {
+        setTryOnImageUrl(null);
+        setTryOnStatus(
+          result.fallback_reason
+            ? `${result.fallback_reason} Local 3D Fit View remains available.`
+            : "Gemini unavailable. Local 3D Fit View remains available.",
+        );
+        setStudioMode("3d_fit");
+        return;
+      }
+      setTryOnImageUrl(new URL(result.image_url, API_BASE).toString());
+      setStudioMode("on_me");
+      setTryOnStatus(
+        result.cache_hit
+          ? "Loaded cached photorealistic try-on."
+          : "Photorealistic try-on generated.",
+      );
+    } catch (error) {
+      setTryOnImageUrl(null);
+      setTryOnStatus(
+        error instanceof Error
+          ? `${error.message} Local 3D Fit View remains available.`
+          : "Could not render. Local 3D Fit View remains available.",
+      );
+      setStudioMode("3d_fit");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const orderedJewelryAssets = [...jewelryAssets].sort((a, b) => {
     const order = [
       "Royal Jhumka",
@@ -740,9 +833,10 @@ export default function StudioPage() {
           </span>
           <span aria-label="Metal finish" style={{ display: "flex", gap: 4 }}>
             {([
-              ["yellow_gold", "18k Yellow Gold"],
+              ["22k_yellow_gold", "22k Yellow Gold"],
+              ["18k_yellow_gold", "18k Yellow Gold"],
               ["white_gold", "White Gold"],
-              ["rose_gold", "18k Rose Gold"],
+              ["18k_rose_gold", "18k Rose Gold"],
             ] as const).map(([finish, label]) => (
               <button
                 key={finish}
@@ -787,45 +881,163 @@ export default function StudioPage() {
             background: "radial-gradient(ellipse at 50% 42%, #262932 0%, #11141a 72%)",
           }}
         >
-          <div style={{ position: "absolute", left: 14, right: 14, top: 14, zIndex: 2, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-            <strong style={{ fontSize: 13 }}>{cameraActive ? "Live Capture" : "Reference Photo"}</strong>
-            <span style={{ color: "#aab2bf", fontSize: 11 }}>{uploadFiles.length === 3 ? "3 guided views selected" : "Front / Left 45° / Right 45°"}</span>
+          <div style={{ position: "absolute", left: 14, right: 14, top: 14, zIndex: 4, display: "flex", gap: 6 }}>
+            {([
+              ["on_me", "On Me"],
+              ["before_after", "Before & After"],
+              ["3d_fit", "3D Fit View"],
+            ] as const).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={studioMode === mode}
+                onClick={() => setStudioMode(mode)}
+                style={{
+                  ...controlButton,
+                  padding: "7px 9px",
+                  fontSize: 11,
+                  borderColor: studioMode === mode ? "#f5c96b" : "#343943",
+                  background: "rgba(17,20,26,.92)",
+                }}
+              >
+                {label}
+              </button>
+            ))}
           </div>
-          <video
-            ref={captureVideoRef}
-            autoPlay
-            muted
-            playsInline
-            aria-label="Live camera preview"
-            style={{
-              display: cameraActive ? "block" : "none",
-              position: "absolute",
-              inset: 0,
-              width: "100%",
-              height: "100%",
-              objectFit: "cover",
-              borderRadius: 16,
-              background: "#0b0d11",
-              transform: "scaleX(-1)",
-            }}
-          />
-          {photoUrl && (
-            <img
-              src={photoUrl}
-              alt="Original face photo for virtual jewelry try-on"
-              hidden={cameraActive}
-              style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain" }}
+          {studioMode === "3d_fit" ? (
+            <TryOnCanvas
+              canvasHeight="100%"
+              headGlbUrl={headGlbUrl}
+              jewelryGlbUrl={jewelryGlbUrl}
+              anchor={activeAnchor}
+              metalFinish={metalFinish}
+              cameraPreset={cameraPreset}
+              earSide={earSide}
+              anchorTarget={target}
+              jewelryScale={jewelrySize}
+              defaultScaleMm={selectedAsset?.default_scale_mm ?? 10}
+              offsetMm={offsetMm}
+              pickLandmarkMode={false}
+              anchors={anchors}
+              neckChainAnchors={anchors?.neck?.neck_chain_curve}
+              showJewelry={showJewelry}
+              showWireframe={showWireframe}
+              showLandmarks={showLandmarks}
+              showAnchors={showAnchors}
+              onError={setErrorMessage}
             />
+          ) : (
+            <>
+              <video
+                ref={captureVideoRef}
+                autoPlay
+                muted
+                playsInline
+                aria-label="Live camera preview"
+                style={{
+                  display: cameraActive ? "block" : "none",
+                  position: "absolute",
+                  inset: 0,
+                  width: "100%",
+                  height: "100%",
+                  objectFit: "cover",
+                  borderRadius: 16,
+                  background: "#0b0d11",
+                  transform: "scaleX(-1)",
+                }}
+              />
+              {photoUrl && studioMode === "on_me" && (
+                <img
+                  ref={photoImageRef}
+                  src={tryOnImageUrl ?? photoUrl}
+                  alt="Photorealistic on-me jewellery try-on"
+                  hidden={cameraActive}
+                  onPointerDown={(event) => {
+                    if (cameraActive) return;
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    setPlacementDragging(true);
+                    handlePhotoPlacement(event);
+                  }}
+                  onPointerMove={(event) => {
+                    if (placementDragging) handlePhotoPlacement(event);
+                  }}
+                  onPointerUp={() => setPlacementDragging(false)}
+                  onPointerCancel={() => setPlacementDragging(false)}
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    width: "100%",
+                    height: "100%",
+                    objectFit: "contain",
+                    cursor: "crosshair",
+                  }}
+                />
+              )}
+              {photoUrl && studioMode === "before_after" && (
+                <>
+                  <img
+                    ref={photoImageRef}
+                    src={photoUrl}
+                    alt="Original customer photo"
+                    onPointerDown={(event) => {
+                      event.currentTarget.setPointerCapture(event.pointerId);
+                      setPlacementDragging(true);
+                      handlePhotoPlacement(event);
+                    }}
+                    onPointerMove={(event) => {
+                      if (placementDragging) handlePhotoPlacement(event);
+                    }}
+                    onPointerUp={() => setPlacementDragging(false)}
+                    onPointerCancel={() => setPlacementDragging(false)}
+                    style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain", cursor: "crosshair" }}
+                  />
+                  {tryOnImageUrl && (
+                    <img
+                      src={tryOnImageUrl}
+                      alt="Photorealistic try-on comparison"
+                      style={{
+                        position: "absolute",
+                        inset: 0,
+                        width: "100%",
+                        height: "100%",
+                        objectFit: "contain",
+                        clipPath: "inset(0 0 0 50%)",
+                        pointerEvents: "none",
+                      }}
+                    />
+                  )}
+                  <div style={{ position: "absolute", left: "50%", top: 0, bottom: 0, width: 2, background: "#f5c96b", zIndex: 3 }} />
+                </>
+              )}
+              {maskCenterUv && (
+                <span
+                  aria-label="Try-on placement point"
+                  style={{
+                    position: "absolute",
+                    left: `${maskCenterUv[0] * 100}%`,
+                    top: `${maskCenterUv[1] * 100}%`,
+                    zIndex: 3,
+                    width: 14,
+                    height: 14,
+                    borderRadius: "50%",
+                    border: "2px solid #f5c96b",
+                    background: "rgba(245,201,107,.25)",
+                    transform: "translate(-50%, -50%)",
+                    pointerEvents: "none",
+                  }}
+                />
+              )}
+              {!photoUrl && !cameraActive && (
+                <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", color: "#9aa4b2", textAlign: "center", padding: 24 }}>
+                  <div>
+                    <strong style={{ display: "block", color: "#e5e7eb", marginBottom: 8 }}>Your photo becomes the try-on stage</strong>
+                    Upload a face photo or capture three guided views to create a reusable 3D avatar.
+                  </div>
+                </div>
+              )}
+            </>
           )}
-          {!photoUrl && !cameraActive && (
-            <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", color: "#9aa4b2", textAlign: "center", padding: 24 }}>
-              <div>
-                <strong style={{ display: "block", color: "#e5e7eb", marginBottom: 8 }}>Your photo becomes the try-on stage</strong>
-                Upload a face photo or capture three guided views to create a reusable 3D avatar.
-              </div>
-            </div>
-          )}
-          <div style={{ position: "absolute", left: 14, right: 14, bottom: 14, zIndex: 2, display: "grid", gap: 8 }}>
+          <div style={{ position: "absolute", left: 14, right: 14, bottom: 14, zIndex: 5, display: "grid", gap: 8 }}>
             {cameraActive && (
               <div style={{ padding: 9, borderRadius: 10, background: "rgba(7,9,12,.78)", color: "#e5e7eb", fontSize: 11 }}>
                 Pose: {GUIDED_VIEW_LABELS[activeGuidedView]}
@@ -834,6 +1046,16 @@ export default function StudioPage() {
               </div>
             )}
             <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 6 }}>
+              {studioMode !== "3d_fit" && (
+                <button
+                  type="button"
+                  onClick={() => void handleRenderTryOn()}
+                  disabled={loading || !sessionId || !selectedAsset}
+                  style={{ ...controlButton, background: "#f5c96b", color: "#171717", fontWeight: 700 }}
+                >
+                  {loading ? "Rendering…" : "Render Photorealistic Look"}
+                </button>
+              )}
               {cameraActive ? (
                 <>
                   {FULL_GUIDED_VIEW_NAMES.map((view) => (
@@ -868,6 +1090,11 @@ export default function StudioPage() {
                 </>
               )}
             </div>
+            {tryOnStatus && (
+              <div style={{ padding: "6px 9px", borderRadius: 8, background: "rgba(7,9,12,.78)", color: "#dbeafe", fontSize: 11, textAlign: "center" }}>
+                {tryOnStatus}
+              </div>
+            )}
           </div>
         </div>
 
@@ -1052,6 +1279,10 @@ export default function StudioPage() {
           <label style={{ flex: "1 1 300px", fontSize: 12, color: "#cbd5e1" }}>
             <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} style={{ marginRight: 8 }} />
             I consent to local processing; media stays on this machine.
+          </label>
+          <label style={{ flex: "1 1 300px", fontSize: 12, color: "#cbd5e1" }}>
+            <input type="checkbox" checked={cloudConsent} onChange={(event) => setCloudConsent(event.target.checked)} style={{ marginRight: 8 }} />
+            Allow Gemini Photorealistic Try-On (cloud processing).
           </label>
           <button type="button" onClick={handleUpload} disabled={loading || recording || !uploadFiles.length || !consent} style={controlButton}>
             {loading ? "Processing..." : "Upload & Reconstruct"}

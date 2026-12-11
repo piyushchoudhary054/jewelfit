@@ -7,7 +7,13 @@ import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type { AnchorFrame, AttachmentTarget, EarAnchorsResponse } from "@/lib/api";
 
-export type MetalFinish = "yellow_gold" | "white_gold" | "rose_gold";
+export type MetalFinish =
+  | "yellow_gold"
+  | "22k_yellow_gold"
+  | "18k_yellow_gold"
+  | "white_gold"
+  | "rose_gold"
+  | "18k_rose_gold";
 export type CameraPreset =
   | "front"
   | "left_ear"
@@ -41,8 +47,11 @@ interface TryOnCanvasProps {
 
 const METAL_COLORS: Record<MetalFinish, { color: number; metalness: number; roughness: number }> = {
   yellow_gold: { color: 0xf5c96b, metalness: 0.94, roughness: 0.18 },
+  "22k_yellow_gold": { color: 0xfcca52, metalness: 0.96, roughness: 0.16 },
+  "18k_yellow_gold": { color: 0xf5c96b, metalness: 0.94, roughness: 0.18 },
   white_gold: { color: 0xe8edf2, metalness: 0.96, roughness: 0.14 },
   rose_gold: { color: 0xe8a598, metalness: 0.93, roughness: 0.2 },
+  "18k_rose_gold": { color: 0xe8a598, metalness: 0.93, roughness: 0.2 },
 };
 
 function createGemMaterial(pearl: boolean): THREE.MeshPhysicalMaterial {

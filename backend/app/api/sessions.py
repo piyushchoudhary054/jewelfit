@@ -11,14 +11,17 @@ from sqlalchemy.orm import Session
 
 from backend.app.config import settings
 from backend.app.database import get_db
-from backend.app.models import ReconstructionJob, ScanSession
+from backend.app.models import JewelryAsset, ReconstructionJob, ScanSession
 from backend.app.schemas import (
     AnchorUpdateIn,
     HairstyleUpdateIn,
     SessionCreate,
     SessionOut,
     SessionUploadOut,
+    TryOnRenderIn,
+    TryOnRenderOut,
 )
+from backend.app.services.gemini_tryon import generate_photorealistic_tryon
 from pipeline.reconstruct.face_texture import clamp_glb_texture_wrapping
 from pipeline.landmarks.ear_anchors import solve_ear_anchors
 from pipeline.templates.hair_builder import replace_scene_hairstyle
@@ -41,6 +44,32 @@ FULL_GUIDED_VIEW_NAMES = (
     "neck_upper_chest",
 )
 MAX_UPLOAD_BYTES = 250 * 1024 * 1024
+
+
+def _session_source_image(session: ScanSession) -> Path:
+    source = Path(session.input_path or "")
+    if source.is_file():
+        return source
+    if source.is_dir():
+        for candidate in (
+            source / "front.png",
+            source / "front.jpg",
+            source / "front.jpeg",
+            source / "front.webp",
+        ):
+            if candidate.is_file():
+                return candidate
+        images = sorted(
+            path
+            for path in source.iterdir()
+            if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
+        )
+        if images:
+            return images[0]
+    raise HTTPException(
+        status_code=409,
+        detail="The session source image is missing.",
+    )
 
 
 @router.post("", response_model=SessionOut, status_code=201)
@@ -286,3 +315,36 @@ def update_session_anchors(
     )
     db.commit()
     return updated
+
+
+@router.post("/{session_id}/tryon-render", response_model=TryOnRenderOut)
+def render_tryon(
+    session_id: str,
+    payload: TryOnRenderIn,
+    db: Session = Depends(get_db),
+):
+    session = db.get(ScanSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="ScanSession not found")
+    asset = db.get(JewelryAsset, payload.jewelry_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Jewelry asset not found")
+
+    run_dir = settings.storage_dir / "runs" / session.id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    source_image = _session_source_image(session)
+    result = generate_photorealistic_tryon(
+        session_id=session.id,
+        jewelry_id=asset.id,
+        slot=payload.slot,
+        metal_finish=payload.metal_finish,
+        size_scale=payload.size_scale,
+        source_image_path=source_image,
+        glb_path=Path(asset.glb_path),
+        run_dir=run_dir,
+        cloud_consent=payload.cloud_consent,
+        gemini_api_key=settings.gemini_api_key,
+        gemini_image_model=settings.gemini_image_model,
+        mask_center_uv=payload.mask_center_uv,
+    )
+    return result

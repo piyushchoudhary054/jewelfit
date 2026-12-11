@@ -82,3 +82,25 @@ class AnchorUpdateIn(BaseModel):
 
 class HairstyleUpdateIn(BaseModel):
     hairstyle: str = Field(..., pattern="^(auto|short|long)$")
+
+
+class TryOnRenderIn(BaseModel):
+    jewelry_id: str = Field(..., min_length=1)
+    slot: str = Field(..., min_length=1)
+    metal_finish: str = Field(default="yellow_gold", min_length=1)
+    size_scale: float = Field(default=1.0, ge=0.55, le=1.85)
+    cloud_consent: bool = False
+    mask_center_uv: tuple[float, float] | None = None
+
+
+class TryOnRenderOut(BaseModel):
+    status: str
+    cache_hit: bool
+    image_url: str | None
+    fallback: bool
+    fallback_reason: str | None
+    mask_url: str | None = None
+    jewel_ref_url: str | None = None
+    head_pose: dict | None = None
+    mask_meta: dict | None = None
+    model: str | None = None
