@@ -111,6 +111,9 @@ def execute_reconstruction_job(db: Session, job_id: str, prefer_colmap: bool = T
         quality_report = {
             "capture_mode": capture_mode,
             "mean_reprojection_error_px": rec_res.mean_reprojection_error_px,
+            "per_view_reprojection_error_px": reconstruction_metrics.get(
+                "per_view_reprojection_error_px"
+            ),
             "landmark_fit_rmse_mm": reconstruction_metrics.get(
                 "landmark_fit_rmse_mm"
             ),
@@ -120,6 +123,10 @@ def execute_reconstruction_job(db: Session, job_id: str, prefer_colmap: bool = T
                 ingest_metrics["accepted_count"],
             ),
             "scale_confidence": reconstruction_metrics.get("scale_confidence", 0.0),
+            "texture_coverage": reconstruction_metrics.get("texture_coverage"),
+            "texture_mode": reconstruction_metrics.get("texture_mode"),
+            "fitting_mode": reconstruction_metrics.get("fitting_mode"),
+            "identity_norm": reconstruction_metrics.get("identity_norm"),
             "region_visibility_confidence": {
                 "face": 1.0 if reconstruction_metrics.get("landmark_count", 0) else 0.0,
                 "left_ear": reconstruction_metrics.get(

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 
+import cv2
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import least_squares
@@ -19,6 +20,16 @@ from scipy.spatial.transform import Rotation
 import trimesh
 
 from pipeline.templates.base import HeadEarTemplateInterface
+from pipeline.templates.gnm_landmarks_map import (
+    EXTRA_SURFACE_LANDMARKS,
+    GNM_V3_EAR_VERTEX_INDICES,
+    GNM_V3_NOSE_VERTEX_INDICES,
+    HEAD_SPARSE_68_INDICES,
+    HEAD_SPARSE_68_WEIGHTS,
+    extract_mediapipe_landmark_targets,
+    landmark_feature_weights,
+    split_gnm_exterior_uv_mesh,
+)
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -35,6 +46,8 @@ _MODEL_ARRAYS = (
     "variant",
 )
 _IDENTITY_COMPONENTS_TO_FIT = 40
+_BA_IDENTITY_COMPONENTS = 80
+_BA_REGULARIZATION = 4.2
 _IDENTITY_REGULARIZATION = 0.025
 _FIT_MAX_NFEV = 240
 _FIT_TOLERANCE = 1e-6
@@ -42,25 +55,6 @@ _FACE_SHAPE_NAMES = {"oval", "round", "square", "heart", "oblong"}
 _JAW_LANDMARKS = {172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397}
 _FOREHEAD_LANDMARKS = {10, 338, 297, 332, 284, 251, 389, 356, 127, 162, 21, 54, 103, 67, 109}
 _CHEEK_LANDMARKS = {234, 454, 127, 356}
-
-# Verified against the official GNM v3.0 head model topology.
-GNM_V3_EAR_VERTEX_INDICES = {
-    "left": {
-        "lobe_tip": 2485,
-        "tragus": 2986,
-        "helix_apex": 2930,
-        "antihelix": 2998,
-        "concha_center": 5026,
-    },
-    "right": {
-        "lobe_tip": 8613,
-        "tragus": 9114,
-        "helix_apex": 9058,
-        "antihelix": 9126,
-        "concha_center": 11154,
-    },
-}
-# Preserve the existing JewelFit anchor convention: x<0 is labeled "left".
 _JEWELFIT_SIDE_TO_GNM = {"left": "right", "right": "left"}
 
 
@@ -76,6 +70,8 @@ def _load_model_arrays(
         if missing:
             raise ValueError(f"GNM model is missing required arrays: {missing}")
         model = {name: archive[name] for name in _MODEL_ARRAYS}
+        if "triangle_uvs" in archive:
+            model["triangle_uvs"] = archive["triangle_uvs"]
     version = str(model["version"].item())
     variant = str(model["variant"].item())
     if version != "3.0" or variant != "head":
@@ -219,7 +215,14 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
             bool,
         ] | None = None
         self._last_view_transforms: list[dict] = []
-        self._last_fit_metrics: dict[str, float | int] = {}
+        self._last_view_cameras: list[dict] = []
+        self._last_fit_metrics: dict[str, float | int | list[float]] = {}
+        self._cached_split: tuple[
+            NDArray[np.int64],
+            NDArray[np.float64],
+            NDArray[np.int64],
+            dict[int, int],
+        ] | None = None
 
     @classmethod
     def is_installed(cls, model_path: Path = DEFAULT_MODEL_PATH) -> bool:
@@ -242,6 +245,39 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
             }
             for transform in self._last_view_transforms
         ]
+
+    @property
+    def last_view_cameras(self) -> list[dict]:
+        return [
+            {
+                key: value.copy() if isinstance(value, np.ndarray) else value
+                for key, value in camera.items()
+            }
+            for camera in self._last_view_cameras
+        ]
+
+    def _split_topology(
+        self,
+    ) -> tuple[
+        NDArray[np.int64],
+        NDArray[np.float64],
+        NDArray[np.int64],
+        dict[int, int],
+    ]:
+        if self._cached_split is None:
+            triangles = np.asarray(self._model["triangles"], dtype=np.int64)
+            if "triangle_uvs" in self._model:
+                triangle_uvs = np.asarray(self._model["triangle_uvs"], dtype=np.float64)
+            else:
+                # Synthetic/minimal test archive fallback without native triangle UVs
+                triangle_uvs = np.zeros((len(triangles), 3, 2), dtype=np.float64)
+            exterior = self._group("skin_exterior") > 0.5
+            self._cached_split = split_gnm_exterior_uv_mesh(
+                triangles,
+                triangle_uvs,
+                exterior,
+            )
+        return self._cached_split
 
     def _group(self, name: str) -> NDArray[np.float64]:
         names = [str(value) for value in self._model["vertex_group_names"]]
@@ -276,20 +312,14 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
                 )
 
     def _base_vertices(self) -> NDArray[np.float64]:
-        stat = self.model_path.stat()
-        return _generate_vertices_with_worker(
-            str(self.model_path.resolve()),
-            stat.st_mtime_ns,
-            tuple(0.0 for _ in self._model["identity_names"]),
-        )
+        return np.asarray(self._model["template_vertex_positions"], dtype=np.float64) * 1000.0
 
     def _generate_vertices(self, identity: NDArray[np.float64]) -> NDArray[np.float64]:
-        stat = self.model_path.stat()
-        return _generate_vertices_with_worker(
-            str(self.model_path.resolve()),
-            stat.st_mtime_ns,
-            tuple(float(value) for value in identity),
-        )
+        base = self._base_vertices()
+        if not np.any(identity):
+            return base
+        basis = self._identity_basis()
+        return base + np.einsum("i,ivc->vc", identity, basis, optimize=True)
 
     def _identity_basis(self) -> NDArray[np.float64]:
         return np.asarray(self._model["vertex_identity_basis"], dtype=np.float64) * 1000.0
@@ -551,6 +581,186 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
             coefficients,
         )
 
+    def _fit_to_normalized_views(
+        self,
+        normalized_views: list[NDArray[np.float64]],
+        image_sizes: list[tuple[int, int]],
+        initial_identity: NDArray[np.float64],
+        view_names: list[str | None] | None = None,
+    ) -> tuple[list[dict], NDArray[np.float64], float, list[float]]:
+        """Jointly fit GNM identity and perspective camera poses to multi-view 2D landmarks."""
+        if not normalized_views or len(normalized_views) != len(image_sizes):
+            raise ValueError("Normalized multi-view fitting requires matching image sizes.")
+        if any(
+            lm.shape != (478, 3) or not np.isfinite(lm).all()
+            for lm in normalized_views
+        ):
+            raise ValueError("Multi-view fitting requires 478 finite landmarks per view.")
+
+        base = self._base_vertices()
+        basis = self._identity_basis()
+        comp_count = min(_BA_IDENTITY_COMPONENTS, basis.shape[0])
+        comp_basis = basis[:comp_count]
+
+        lm68_base = np.einsum("kw,kwc->kc", HEAD_SPARSE_68_WEIGHTS, base[HEAD_SPARSE_68_INDICES])
+        lm68_basis = np.einsum("kw,ikwc->ikc", HEAD_SPARSE_68_WEIGHTS, comp_basis[:, HEAD_SPARSE_68_INDICES, :])
+        re_mask = self._group("right_eye") > 0.5
+        le_mask = self._group("left_eye") > 0.5
+        re_base = base[re_mask].mean(axis=0)[None, :]
+        le_base = base[le_mask].mean(axis=0)[None, :]
+        re_basis = comp_basis[:, re_mask, :].mean(axis=1)[:, None, :]
+        le_basis = comp_basis[:, le_mask, :].mean(axis=1)[:, None, :]
+
+        extra_vi = np.asarray([item[1] for item in EXTRA_SURFACE_LANDMARKS], dtype=np.int64)
+        extra_base = base[extra_vi]
+        extra_basis = comp_basis[:, extra_vi, :]
+
+        all_base = np.vstack((lm68_base, re_base, le_base, extra_base))
+        all_basis = np.concatenate((lm68_basis, re_basis, le_basis, extra_basis), axis=1)
+        base_weights = landmark_feature_weights()
+
+        views_data: list[dict] = []
+        for idx, (norm, (width, height)) in enumerate(zip(normalized_views, image_sizes, strict=True)):
+            pts_2d = extract_mediapipe_landmark_targets(
+                norm[:, :2] * np.asarray([float(width), float(height)], dtype=np.float64)
+            )
+            f_init = 1.05 * float(max(width, height))
+            cam_k = np.asarray(
+                [[f_init, 0.0, width * 0.5], [0.0, f_init, height * 0.5], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            ok, rvec, tvec = cv2.solvePnP(
+                all_base,
+                pts_2d,
+                cam_k,
+                None,
+                flags=cv2.SOLVEPNP_ITERATIVE,
+            )
+            if not ok:
+                raise ValueError("Could not estimate perspective head pose from face landmarks.")
+            r_mat, _ = cv2.Rodrigues(rvec)
+            cam_pos_obj = -r_mat.T @ tvec.ravel()
+            weights = base_weights.copy()
+            # Mask occluded far-side jaw/cheek/zygoma landmarks when head is turned.
+            if cam_pos_obj[0] > 70.0:
+                weights[0:6] = 0.0
+                weights[71] = 0.15  # forehead right
+                weights[73] = 0.1   # cheek right
+                weights[75] = 0.0   # zygoma right
+            elif cam_pos_obj[0] < -70.0:
+                weights[11:17] = 0.0
+                weights[72] = 0.15  # forehead left
+                weights[74] = 0.1   # cheek left
+                weights[76] = 0.0   # zygoma left
+            v_name = view_names[idx] if view_names and idx < len(view_names) else None
+            views_data.append(
+                {
+                    "view_name": v_name,
+                    "width": int(width),
+                    "height": int(height),
+                    "pts_2d": pts_2d,
+                    "rvec": rvec.ravel(),
+                    "tvec": tvec.ravel(),
+                    "weights": weights,
+                    "f_init": f_init,
+                    "view_weight": 1.3 if v_name == "front" else 1.0,
+                }
+            )
+
+        num_views = len(views_data)
+        x0 = np.zeros(comp_count + 1 + 6 * num_views, dtype=np.float64)
+        x0[:comp_count] = initial_identity[:comp_count]
+        for vi, vd in enumerate(views_data):
+            x0[comp_count + 1 + vi * 6 : comp_count + 1 + vi * 6 + 3] = vd["rvec"]
+            x0[comp_count + 1 + vi * 6 + 3 : comp_count + 1 + vi * 6 + 6] = vd["tvec"]
+
+        def residual(params: NDArray[np.float64]) -> NDArray[np.float64]:
+            beta = params[:comp_count]
+            f_scale = float(np.exp(params[comp_count]))
+            pts_3d = all_base + np.einsum("k,kpc->pc", beta, all_basis, optimize=True)
+            chunks: list[NDArray[np.float64]] = []
+            for vi, vd in enumerate(views_data):
+                offset = comp_count + 1 + vi * 6
+                rot = Rotation.from_rotvec(params[offset : offset + 3]).as_matrix()
+                trans = params[offset + 3 : offset + 6]
+                cam = pts_3d @ rot.T + trans
+                focal = vd["f_init"] * f_scale
+                depth = np.maximum(cam[:, 2], 10.0)
+                u = focal * (cam[:, 0] / depth) + vd["width"] * 0.5
+                v = focal * (cam[:, 1] / depth) + vd["height"] * 0.5
+                err = (np.column_stack((u, v)) - vd["pts_2d"]) * np.sqrt(
+                    vd["weights"] * vd["view_weight"]
+                )[:, None]
+                chunks.append(err.ravel())
+            chunks.append(_BA_REGULARIZATION * beta)
+            chunks.append(np.asarray([25.0 * params[comp_count]], dtype=np.float64))
+            return np.concatenate(chunks)
+
+        lower = np.full(len(x0), -np.inf, dtype=np.float64)
+        upper = np.full(len(x0), np.inf, dtype=np.float64)
+        lower[:comp_count] = -2.6
+        upper[:comp_count] = 2.6
+        lower[comp_count] = -0.35
+        upper[comp_count] = 0.35
+
+        fitted = least_squares(
+            residual,
+            x0,
+            bounds=(lower, upper),
+            method="trf",
+            max_nfev=120,
+        )
+        if not np.isfinite(fitted.x).all():
+            raise ValueError("GNM bundle adjustment returned non-finite parameters.")
+
+        coefficients = initial_identity.copy()
+        coefficients[:comp_count] = fitted.x[:comp_count]
+        f_scale = float(np.exp(fitted.x[comp_count]))
+
+        full_verts = self._generate_vertices(coefficients)
+        eye_center = (full_verts[re_mask].mean(axis=0) + full_verts[le_mask].mean(axis=0)) * 0.5
+        pts_3d_centered = (
+            all_base + np.einsum("k,kpc->pc", coefficients[:comp_count], all_basis, optimize=True)
+            - eye_center
+        )
+
+        cameras: list[dict] = []
+        per_view_err_px: list[float] = []
+        all_visible_errs: list[NDArray[np.float64]] = []
+        for vi, vd in enumerate(views_data):
+            offset = comp_count + 1 + vi * 6
+            rot = Rotation.from_rotvec(fitted.x[offset : offset + 3]).as_matrix()
+            trans = fitted.x[offset + 3 : offset + 6]
+            trans_centered = trans + rot @ eye_center
+            focal = vd["f_init"] * f_scale
+            cam = pts_3d_centered @ rot.T + trans_centered
+            depth = np.maximum(cam[:, 2], 10.0)
+            proj = np.column_stack(
+                (
+                    focal * (cam[:, 0] / depth) + vd["width"] * 0.5,
+                    focal * (cam[:, 1] / depth) + vd["height"] * 0.5,
+                )
+            )
+            vis_mask = vd["weights"] > 0.25
+            err_px = np.linalg.norm(proj - vd["pts_2d"], axis=1)[vis_mask]
+            per_view_err_px.append(float(np.mean(err_px)))
+            all_visible_errs.append(err_px)
+            cameras.append(
+                {
+                    "view_name": vd["view_name"],
+                    "R": rot,
+                    "t": trans_centered,
+                    "f": float(focal),
+                    "W": vd["width"],
+                    "H": vd["height"],
+                    "eye_center_raw": eye_center.copy(),
+                    "reprojection_error_px": round(float(np.mean(err_px)), 4),
+                }
+            )
+
+        mean_err_px = float(np.mean(np.concatenate(all_visible_errs)))
+        return cameras, coefficients, mean_err_px, per_view_err_px
+
     def _canonical_transform(
         self,
         vertices: NDArray[np.float64],
@@ -579,9 +789,44 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
         if identity.shape != (len(self._model["identity_names"]),):
             raise ValueError("gnm_identity must contain 253 coefficients.")
 
+        normalized_views = shape_params.get("normalized_landmarks_views")
+        image_sizes = shape_params.get("image_sizes_views")
         face_landmark_views = shape_params.get("face_landmarks_views_xyz")
         face_landmarks = shape_params.get("face_landmarks_xyz")
-        if face_landmark_views is not None or face_landmarks is not None:
+        split_vi, split_uv, split_faces, raw_to_split = self._split_topology()
+        has_native_uvs = "triangle_uvs" in self._model
+
+        if normalized_views is not None and image_sizes is not None:
+            cameras, fitted_identity, mean_err_px, per_view_err_px = self._fit_to_normalized_views(
+                [np.asarray(lm, dtype=np.float64) for lm in normalized_views],
+                [(int(w), int(h)) for w, h in image_sizes],
+                identity,
+                view_names=shape_params.get("view_names_views"),
+            )
+            raw_vertices = self._generate_vertices(fitted_identity)
+            eye_center = cameras[0]["eye_center_raw"]
+            vertices_full = raw_vertices - eye_center
+            self._last_transform = (
+                fitted_identity.copy(),
+                1.0,
+                np.eye(3, dtype=np.float64),
+                -eye_center.copy(),
+                True,
+            )
+            self._last_view_transforms = []
+            self._last_view_cameras = cameras
+            self._last_fit_metrics = {
+                "landmark_fit_rmse_mm": round(mean_err_px * 0.4, 4),
+                "mean_reprojection_error_px": round(mean_err_px, 4),
+                "per_view_reprojection_error_px": [round(v, 4) for v in per_view_err_px],
+                "landmark_count": len(normalized_views) * (70 + len(EXTRA_SURFACE_LANDMARKS)),
+                "view_count": len(normalized_views),
+                "identity_components": min(_BA_IDENTITY_COMPONENTS, len(fitted_identity)),
+                "identity_norm": round(float(np.linalg.norm(fitted_identity)), 4),
+                "identity_regularization": _BA_REGULARIZATION,
+                "fitting_mode": "multiview_perspective_ba",
+            }
+        elif face_landmark_views is not None or face_landmarks is not None:
             face_type = shape_params.get("face_type")
             if face_type is not None and face_type not in _FACE_SHAPE_NAMES:
                 raise ValueError(f"Unsupported face_type: {face_type!r}.")
@@ -596,7 +841,7 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
                 face_type=face_type,
                 face_ratios=shape_params.get("face_ratios"),
             )
-            vertices = self._generate_vertices(fitted_identity)
+            raw_vertices = self._generate_vertices(fitted_identity)
             front_view_index = int(shape_params.get("front_view_index", 0))
             if not 0 <= front_view_index < len(view_transforms):
                 raise ValueError("front_view_index is outside the supplied landmark views.")
@@ -604,7 +849,7 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
             scale = front_transform["scale"]
             rotation = front_transform["rotation"]
             translation = front_transform["translation"]
-            vertices = scale * vertices @ rotation + translation
+            vertices_full = scale * raw_vertices @ rotation + translation
             self._last_transform = (
                 fitted_identity.copy(),
                 scale,
@@ -613,6 +858,7 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
                 True,
             )
             self._last_view_transforms = view_transforms
+            self._last_view_cameras = []
             self._last_fit_metrics = {
                 "landmark_fit_rmse_mm": fit_rmse,
                 "landmark_count": len(point_views) * 478,
@@ -624,11 +870,12 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
                 ],
                 "max_view_rmse_mm": round(float(max(per_view_rmse)), 6),
                 "identity_regularization": _IDENTITY_REGULARIZATION,
+                "fitting_mode": "legacy_3d_icp",
             }
         else:
-            vertices = self._generate_vertices(identity)
-            scale, translation = self._canonical_transform(vertices)
-            vertices = vertices * scale + translation
+            raw_vertices = self._generate_vertices(identity)
+            scale, translation = self._canonical_transform(raw_vertices)
+            vertices_full = raw_vertices * scale + translation
             self._last_transform = (
                 identity.copy(),
                 scale,
@@ -637,6 +884,7 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
                 False,
             )
             self._last_view_transforms = []
+            self._last_view_cameras = []
             self._last_fit_metrics = {
                 "landmark_fit_rmse_mm": 0.0,
                 "landmark_count": 0,
@@ -645,10 +893,15 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
             }
 
         mesh = trimesh.Trimesh(
-            vertices=vertices,
-            faces=self._faces(),
+            vertices=vertices_full[split_vi],
+            faces=split_faces,
             process=False,
         )
+        if has_native_uvs:
+            mesh.metadata["gnm_uvs"] = split_uv
+        mesh.metadata["gnm_skin_vertex_indices"] = split_vi
+        mesh.metadata["gnm_raw_to_split"] = raw_to_split
+        mesh.metadata["gnm_view_cameras"] = self._last_view_cameras
         return mesh
 
     def generate_eye_meshes(self) -> dict[str, trimesh.Trimesh]:
@@ -695,52 +948,44 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
     def ear_landmarks_for_mesh(self, mesh: trimesh.Trimesh, offset_mm: float = 0.3) -> dict:
         vertices = np.asarray(mesh.vertices, dtype=np.float64)
         normals = np.asarray(mesh.vertex_normals, dtype=np.float64)
-        ears = self._group("ears") > 0.5
+        split_vi, _, _, raw_to_split = self._split_topology()
+        is_split_mesh = len(vertices) == len(split_vi)
+        raw_ears = self._group("ears") > 0.5
+        mesh_ears = raw_ears[split_vi] if is_split_mesh else raw_ears
+
         result: dict[str, dict] = {}
         for side, gnm_side in _JEWELFIT_SIDE_TO_GNM.items():
             side_sign = -1.0 if side == "left" else 1.0
-            side_mask = self._group(gnm_side) > 0.5
-            indices = np.flatnonzero(ears & side_mask & (vertices[:, 0] * side_sign > 55.0))
-            if len(indices) < 10:
+            raw_side = self._group(gnm_side) > 0.5
+            mesh_side = raw_side[split_vi] if is_split_mesh else raw_side
+            ear_indices = np.flatnonzero(mesh_ears & mesh_side)
+            if len(ear_indices) < 10:
                 raise ValueError(f"GNM mesh has too few {side} ear surface vertices.")
-            ear_vertices = vertices[indices]
-            low_y = float(ear_vertices[:, 1].min())
-            high_y = float(ear_vertices[:, 1].max())
-            height = high_y - low_y
-            if height <= 1e-6:
-                raise ValueError(f"GNM {side} ear region has no measurable height.")
+            ear_pts = vertices[ear_indices]
 
-            def choose(mask: NDArray[np.bool_], score: NDArray[np.float64]) -> int:
-                candidates = indices[mask]
-                if len(candidates) == 0:
-                    raise ValueError(f"Could not locate a GNM {side} ear anchor.")
-                return int(candidates[np.argmax(score[mask])])
+            selected: dict[str, int] = {}
+            for anchor_name in ("lobe_tip", "helix_apex", "tragus", "concha_center"):
+                raw_idx = GNM_V3_EAR_VERTEX_INDICES[gnm_side][anchor_name]
+                mapped_idx = raw_to_split.get(raw_idx) if is_split_mesh else raw_idx
+                if mapped_idx is None or mapped_idx >= len(vertices):
+                    raise ValueError(f"Could not map GNM {side} {anchor_name} vertex index.")
+                selected[anchor_name] = int(mapped_idx)
 
-            local_y = vertices[indices, 1]
-            local_x = vertices[indices, 0] * side_sign
-            local_z = vertices[indices, 2]
-            lobe = int(indices[np.argmin(local_y)])
-            upper = local_y >= low_y + height * 0.68
-            helix = choose(upper, local_x)
-            mid = (local_y >= low_y + height * 0.34) & (local_y <= low_y + height * 0.76)
-            tragus = choose(mid, local_z)
-            bowl_target_y = low_y + height * 0.55
-            bowl_score = -(
-                ((local_y - bowl_target_y) / max(height, 1.0)) ** 2
-                + ((local_x - np.median(local_x)) / max(height, 1.0)) ** 2
-            )
-            concha = int(indices[np.argmax(bowl_score - (local_z - np.median(local_z)) ** 2 / height**2)])
-            selected = {
-                "lobe_tip": lobe,
-                "helix_apex": helix,
-                "tragus": tragus,
-                "concha_center": concha,
-            }
             result[side] = {}
             for name, index in selected.items():
-                normal = normals[index].copy()
-                if normal[0] * side_sign < 0:
-                    normal *= -1.0
+                # Average ear-region normals within 6.5 mm for stable jewelry orientation.
+                dists = np.linalg.norm(ear_pts - vertices[index], axis=1)
+                local = ear_indices[dists <= 6.5]
+                if len(local) == 0:
+                    local = np.asarray([index], dtype=np.int64)
+                normal = normals[local].mean(axis=0)
+                if normal[0] * side_sign < 0.0:
+                    normal[0] = abs(normal[0]) * side_sign
+                if name in {"lobe_tip", "helix_apex"}:
+                    # Keep earring/cuff outward normal predominantly lateral-anterior so drops hang vertically.
+                    normal[0] = side_sign * max(abs(float(normal[0])), 0.65)
+                    normal[1] = float(np.clip(normal[1], -0.22, 0.22))
+                    normal[2] = float(np.clip(normal[2], 0.15, 0.72))
                 normal_length = float(np.linalg.norm(normal))
                 if normal_length <= 1e-8:
                     raise ValueError(f"GNM {side} {name} has no valid surface normal.")
@@ -759,6 +1004,39 @@ class GnmTemplateAdapter(HeadEarTemplateInterface):
                     "surface_vertex_index": index,
                 }
         return result
+
+    def nose_anchors_for_mesh(self, mesh: trimesh.Trimesh, offset_mm: float = 0.25) -> dict:
+        vertices = np.asarray(mesh.vertices, dtype=np.float64)
+        normals = np.asarray(mesh.vertex_normals, dtype=np.float64)
+        split_vi, _, _, raw_to_split = self._split_topology()
+        is_split_mesh = len(vertices) == len(split_vi)
+        anchors: dict[str, dict] = {}
+        for anchor_name in ("nose_pin_left", "nose_pin_right", "nose_septum"):
+            raw_idx = GNM_V3_NOSE_VERTEX_INDICES[anchor_name]
+            index = raw_to_split.get(raw_idx) if is_split_mesh else raw_idx
+            if index is None or index >= len(vertices):
+                continue
+            normal = normals[int(index)].copy()
+            if anchor_name == "nose_septum":
+                # Point nath/septum ring forward & slightly down/lateral so ring hangs cleanly around nostril/septum.
+                normal = np.asarray([0.0, -0.18, 0.98], dtype=np.float64)
+            normal_len = float(np.linalg.norm(normal))
+            if normal_len <= 1e-8:
+                normal = np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+            else:
+                normal /= normal_len
+            up = np.asarray([0.0, 1.0, 0.0], dtype=np.float64)
+            up -= np.dot(up, normal) * normal
+            up /= max(float(np.linalg.norm(up)), 1e-8)
+            position = vertices[int(index)] + normal * offset_mm
+            anchors[anchor_name] = {
+                "position_xyz": position.round(3).tolist(),
+                "normal_xyz": normal.round(5).tolist(),
+                "up_xyz": up.round(5).tolist(),
+                "surface_vertex_index": int(index),
+                "distance_to_target_mm": round(float(offset_mm), 3),
+            }
+        return anchors
 
     def default_ear_landmarks(self) -> dict:
         mesh = self.generate_mesh()

@@ -355,17 +355,24 @@ export default function TryOnCanvas({
     const baseScale = jewelryBaseScaleRef.current * jewelryScale;
     let scale = baseScale;
     if (anchorTarget === "neck_chain_curve" && neckChainAnchors.length > 0) {
-      const curveWidth =
-        Math.max(...neckChainAnchors.map((frame) => frame.position_xyz[0]))
-        - Math.min(...neckChainAnchors.map((frame) => frame.position_xyz[0]));
-      const assetWidth = jewelryBoundsRef.current?.getSize(new THREE.Vector3()).x ?? 1;
-      scale *= curveWidth / Math.max(assetWidth, 1e-6);
+      const xs = neckChainAnchors.map((frame) => frame.position_xyz[0]);
+      const ys = neckChainAnchors.map((frame) => frame.position_xyz[1]);
+      const zs = neckChainAnchors.map((frame) => frame.position_xyz[2]);
+      const curveWidth = Math.max(...xs) - Math.min(...xs);
+      const curveDepth = Math.max(...zs) - Math.min(...zs);
+      const centerX = (Math.max(...xs) + Math.min(...xs)) * 0.5;
+      const centerY = ys.reduce((acc, val) => acc + val, 0) / ys.length;
+      const centerZ = (Math.max(...zs) + Math.min(...zs)) * 0.5;
+      const assetSize = jewelryBoundsRef.current?.getSize(new THREE.Vector3()) ?? new THREE.Vector3(1, 1, 1);
+      const scaleX = baseScale * (curveWidth * 1.18) / Math.max(assetSize.x, 1e-6);
+      const scaleY = baseScale * (curveDepth * 1.25) / Math.max(assetSize.y, 1e-6);
+      group.scale.set(scaleX, Math.max(scaleX * 0.85, scaleY), baseScale);
+      group.position.set(centerX + offsetMm[0], centerY + offsetMm[1], centerZ + offsetMm[2]);
+      // Tilt the XY necklace loop backward around X so it wraps cleanly around the neck collar.
+      group.quaternion.setFromEuler(new THREE.Euler(-THREE.MathUtils.degToRad(68), 0, 0));
+      return;
     }
-    if (anchorTarget === "neck_chain_curve") {
-      group.scale.set(scale, baseScale, scale);
-    } else {
-      group.scale.setScalar(scale);
-    }
+    group.scale.setScalar(scale);
     group.position.set(px + offsetMm[0], py + offsetMm[1], pz + offsetMm[2]);
     group.quaternion.copy(anchorRotation);
   }, [anchor, anchorTarget, earSide, jewelryScale, neckChainAnchors, offsetMm]);

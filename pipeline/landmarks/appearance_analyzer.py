@@ -176,6 +176,51 @@ def _sample_hair_and_length(
     return hair_rgb.astype(int).tolist(), hair_length
 
 
+def _sample_forehead_hairline_mm(
+    pixels: NDArray[np.uint8],
+    landmarks: NDArray[np.float64],
+    skin_rgb: NDArray[np.uint8],
+    hair_rgb: list[int],
+    interocular_px: float,
+) -> float:
+    """Estimate forehead hairline height above eyebrows (mm) from skin-to-hair transition."""
+    height, width = pixels.shape[:2]
+    brow_indices = [70, 63, 105, 66, 107, 336, 296, 334, 293, 300]
+    brow_y = float(np.min(landmarks[brow_indices, 1])) * height
+    center_x = (float(landmarks[33, 0]) + float(landmarks[263, 0])) * 0.5 * width
+    face_height = max(abs(float(landmarks[10, 1] - landmarks[152, 1])) * height, 1.0)
+    px_per_mm = max(interocular_px / 88.0, face_height / 130.0, 0.5)
+
+    skin_vec = np.asarray(skin_rgb, dtype=np.float32)
+    hair_vec = np.asarray(hair_rgb, dtype=np.float32)
+    if float(np.linalg.norm(skin_vec - hair_vec)) < 25.0:
+        return 30.0
+
+    y_start = max(0, int(brow_y - face_height * 0.45))
+    y_end = max(y_start + 2, int(brow_y - face_height * 0.04))
+    transitions: list[float] = []
+    for offset_x in (-0.35, -0.18, 0.0, 0.18, 0.35):
+        col_x = int(np.clip(center_x + offset_x * interocular_px, 0, width - 1))
+        col = pixels[y_start:y_end, col_x].astype(np.float32)
+        if len(col) < 6:
+            continue
+        d_skin = np.linalg.norm(col - skin_vec, axis=1)
+        d_hair = np.linalg.norm(col - hair_vec, axis=1)
+        is_hair = d_hair < d_skin * 0.85
+        # Walk upward from brow toward top of head (reverse order) to find first sustained hair pixels
+        rev = is_hair[::-1]
+        for idx in range(len(rev) - 3):
+            if rev[idx] and rev[idx + 1] and rev[idx + 2]:
+                hair_row = y_end - 1 - idx
+                dist_mm = (brow_y - hair_row) / px_per_mm
+                if 16.0 <= dist_mm <= 52.0:
+                    transitions.append(float(dist_mm))
+                break
+    if not transitions:
+        return 30.0
+    return round(float(np.clip(np.median(transitions), 22.0, 44.0)), 2)
+
+
 def _photo_alignment(observation: FaceLandmarkObservation) -> tuple[dict, list[list[float]]]:
     landmarks = np.asarray(observation.normalized_xyz, dtype=np.float64)
     points = np.asarray(observation.points_xyz, dtype=np.float64)
@@ -268,6 +313,9 @@ def analyze_appearance(observation: FaceLandmarkObservation) -> dict:
     face_width_px = abs(float(landmarks[234, 0] - landmarks[454, 0])) * image_width
     if interocular_px <= 1e-6 or face_width_px <= 1e-6:
         raise ValueError("Photo overlay scale requires measurable eye and face widths.")
+    hairline_above_brow_mm = _sample_forehead_hairline_mm(
+        pixels, landmarks, skin_rgb, hair_rgb, interocular_px
+    )
     return {
         "face_type": face_type,
         "face_ratios": ratios,
@@ -278,6 +326,7 @@ def analyze_appearance(observation: FaceLandmarkObservation) -> dict:
         "hair_color_hex": _hex(hair_rgb),
         "hairstyle_selection": "auto",
         "applied_hair_length": hair_length,
+        "hairline_above_brow_mm": hairline_above_brow_mm,
         "head_pose": head_pose,
         "visible_ear": (
             "right" if head_pose["yaw_deg"] < -4.0

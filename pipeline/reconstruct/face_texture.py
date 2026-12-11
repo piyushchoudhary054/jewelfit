@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import uuid
 
+import cv2
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image, ImageDraw, ImageFilter
@@ -288,6 +289,259 @@ def _eyeballs_mesh(observation: FaceLandmarkObservation) -> trimesh.Trimesh:
     return combined
 
 
+def _rasterize_view_depth(
+    verts_cam: NDArray[np.float64],
+    faces: NDArray[np.int64],
+    focal: float,
+    cx: float,
+    cy: float,
+    width: int,
+    height: int,
+) -> tuple[NDArray[np.float32], NDArray[np.int32]]:
+    """Rasterize mesh depth and face IDs into a perspective camera view."""
+    z = verts_cam[:, 2]
+    valid_v = z > 10.0
+    safe_z = np.maximum(z, 10.0)
+    u = focal * (verts_cam[:, 0] / safe_z) + cx
+    v = focal * (verts_cam[:, 1] / safe_z) + cy
+
+    f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+    u0, v0 = u[f0], v[f0]
+    u1, v1 = u[f1], v[f1]
+    u2, v2 = u[f2], v[f2]
+    in_bounds = (
+        valid_v[f0]
+        & valid_v[f1]
+        & valid_v[f2]
+        & (np.maximum.reduce([u0, u1, u2]) >= 0.0)
+        & (np.minimum.reduce([u0, u1, u2]) < float(width))
+        & (np.maximum.reduce([v0, v1, v2]) >= 0.0)
+        & (np.minimum.reduce([v0, v1, v2]) < float(height))
+    )
+
+    zbuf = np.full((height, width), np.inf, dtype=np.float32)
+    fbuf = np.full((height, width), -1, dtype=np.int32)
+    for fi in np.flatnonzero(in_bounds):
+        x0, y0 = float(u0[fi]), float(v0[fi])
+        x1, y1 = float(u1[fi]), float(v1[fi])
+        x2, y2 = float(u2[fi]), float(v2[fi])
+        denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if abs(denom) < 1e-4:
+            continue
+        minx = max(0, int(np.floor(min(x0, x1, x2))))
+        maxx = min(width - 1, int(np.ceil(max(x0, x1, x2))))
+        miny = max(0, int(np.floor(min(y0, y1, y2))))
+        maxy = min(height - 1, int(np.ceil(max(y0, y1, y2))))
+        if minx > maxx or miny > maxy:
+            continue
+        gx = np.arange(minx, maxx + 1, dtype=np.float32)[None, :]
+        gy = np.arange(miny, maxy + 1, dtype=np.float32)[:, None]
+        w0 = ((y1 - y2) * (gx - x2) + (x2 - x1) * (gy - y2)) / denom
+        w1 = ((y2 - y0) * (gx - x2) + (x0 - x2) * (gy - y2)) / denom
+        w2 = 1.0 - w0 - w1
+        mask = (w0 >= -1e-3) & (w1 >= -1e-3) & (w2 >= -1e-3)
+        if not np.any(mask):
+            continue
+        depth = (w0 * z[f0[fi]] + w1 * z[f1[fi]] + w2 * z[f2[fi]]).astype(np.float32)
+        patch_z = zbuf[miny : maxy + 1, minx : maxx + 1]
+        upd = mask & (depth < patch_z)
+        if np.any(upd):
+            patch_z[upd] = depth[upd]
+            fbuf[miny : maxy + 1, minx : maxx + 1][upd] = int(fi)
+    return zbuf, fbuf
+
+
+def _bake_native_uv_texture(
+    head_mesh: trimesh.Trimesh,
+    uv_coords: NDArray[np.float64],
+    observations: list[FaceLandmarkObservation],
+    view_cameras: list[dict],
+    skin_rgb: NDArray[np.uint8],
+    hair_rgb: NDArray[np.uint8] | None = None,
+    brow_top_y: float | None = None,
+    has_neck_closeup: bool = False,
+    tex_size: int = TEXTURE_SIZE,
+) -> tuple[Image.Image, float]:
+    """Bake calibrated multi-view photographs into GNM's native UV atlas."""
+    verts = np.asarray(head_mesh.vertices, dtype=np.float64)
+    faces = np.asarray(head_mesh.faces, dtype=np.int64)
+    v_normals = np.asarray(head_mesh.vertex_normals, dtype=np.float64)
+
+    pos_atlas = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
+    nrm_atlas = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
+    uv_mask = np.zeros((tex_size, tex_size), dtype=bool)
+
+    u_px = uv_coords[:, 0] * (tex_size - 1)
+    v_px = (1.0 - uv_coords[:, 1]) * (tex_size - 1)
+    for f0, f1, f2 in faces:
+        x0, y0 = float(u_px[f0]), float(v_px[f0])
+        x1, y1 = float(u_px[f1]), float(v_px[f1])
+        x2, y2 = float(u_px[f2]), float(v_px[f2])
+        denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if abs(denom) < 1e-5:
+            continue
+        minx = max(0, int(np.floor(min(x0, x1, x2))))
+        maxx = min(tex_size - 1, int(np.ceil(max(x0, x1, x2))))
+        miny = max(0, int(np.floor(min(y0, y1, y2))))
+        maxy = min(tex_size - 1, int(np.ceil(max(y0, y1, y2))))
+        if minx > maxx or miny > maxy:
+            continue
+        gx = np.arange(minx, maxx + 1, dtype=np.float32)[None, :]
+        gy = np.arange(miny, maxy + 1, dtype=np.float32)[:, None]
+        w0 = ((y1 - y2) * (gx - x2) + (x2 - x1) * (gy - y2)) / denom
+        w1 = ((y2 - y0) * (gx - x2) + (x0 - x2) * (gy - y2)) / denom
+        w2 = 1.0 - w0 - w1
+        mask = (w0 >= -0.02) & (w1 >= -0.02) & (w2 >= -0.02)
+        if not np.any(mask):
+            continue
+        p = (
+            w0[mask, None] * verts[f0]
+            + w1[mask, None] * verts[f1]
+            + w2[mask, None] * verts[f2]
+        ).astype(np.float32)
+        n = (
+            w0[mask, None] * v_normals[f0]
+            + w1[mask, None] * v_normals[f1]
+            + w2[mask, None] * v_normals[f2]
+        ).astype(np.float32)
+        n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-6)
+        pos_atlas[miny : maxy + 1, minx : maxx + 1][mask] = p
+        nrm_atlas[miny : maxy + 1, minx : maxx + 1][mask] = n
+        uv_mask[miny : maxy + 1, minx : maxx + 1][mask] = True
+
+    tex_pts = pos_atlas[uv_mask]
+    tex_nrms = nrm_atlas[uv_mask]
+    if len(tex_pts) == 0:
+        raise ValueError("UV atlas rasterization produced no valid surface texels.")
+
+    accum_rgb = np.zeros((len(tex_pts), 3), dtype=np.float64)
+    accum_w = np.zeros(len(tex_pts), dtype=np.float64)
+
+    # Fade out lower clavicle/jacket artifacts below the neck unless a neck close-up was supplied.
+    neck_fade = np.ones(len(tex_pts), dtype=np.float64)
+    if not has_neck_closeup:
+        neck_fade = np.clip((tex_pts[:, 1] - (-148.0)) / 24.0, 0.0, 1.0)
+
+    view_samples: list[tuple[NDArray[np.float32], NDArray[np.float64]]] = []
+    for obs, cam_info in zip(observations, view_cameras, strict=True):
+        rot = np.asarray(cam_info["R"], dtype=np.float64)
+        trans = np.asarray(cam_info["t"], dtype=np.float64)
+        focal = float(cam_info["f"])
+        width = int(cam_info["W"])
+        height = int(cam_info["H"])
+        cx, cy = width * 0.5, height * 0.5
+
+        verts_cam = verts @ rot.T + trans
+        zbuf, fbuf = _rasterize_view_depth(verts_cam, faces, focal, cx, cy, width, height)
+        fg_mask = (fbuf >= 0).astype(np.uint8)
+        dist_edge = cv2.distanceTransform(fg_mask, cv2.DIST_L2, 3)
+        edge_weight = np.clip((dist_edge - 1.5) / 6.0, 0.0, 1.0)
+
+        cam_p = tex_pts @ rot.T + trans
+        cam_n = tex_nrms @ rot.T
+        z_p = cam_p[:, 2]
+        safe_zp = np.maximum(z_p, 10.0)
+        u_p = focal * (cam_p[:, 0] / safe_zp) + cx
+        v_p = focal * (cam_p[:, 1] / safe_zp) + cy
+
+        in_img = (
+            (z_p > 10.0)
+            & (u_p >= 1.0)
+            & (u_p < float(width - 2))
+            & (v_p >= 1.0)
+            & (v_p < float(height - 2))
+        )
+        ui = np.clip(np.rint(u_p).astype(int), 0, width - 1)
+        vi = np.clip(np.rint(v_p).astype(int), 0, height - 1)
+        z_rendered = zbuf[vi, ui]
+        visible = in_img & np.isfinite(z_rendered) & (z_p <= z_rendered + 2.5)
+
+        view_dir = -cam_p / np.maximum(np.linalg.norm(cam_p, axis=1, keepdims=True), 1e-6)
+        cos_theta = np.sum(cam_n * view_dir, axis=1)
+        visible &= cos_theta > 0.15
+
+        with Image.open(obs.image_path) as source:
+            photo = np.asarray(source.convert("RGB"), dtype=np.float32)
+        sampled = np.empty((len(u_p), 3), dtype=np.float32)
+        chunk = 16384
+        for start in range(0, len(u_p), chunk):
+            end = min(len(u_p), start + chunk)
+            sampled[start:end] = cv2.remap(
+                photo,
+                u_p[start:end].astype(np.float32).reshape(-1, 1),
+                v_p[start:end].astype(np.float32).reshape(-1, 1),
+                interpolation=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_REPLICATE,
+            ).reshape(-1, 3)
+
+        ew = edge_weight[vi, ui]
+        quality_boost = 1.35 if obs.view_name == "front" else 1.0
+        weight = np.where(
+            visible,
+            (np.maximum(cos_theta, 0.0) ** 3.0) * ew * quality_boost * neck_fade,
+            0.0,
+        )
+        view_samples.append((sampled, weight))
+
+    ref_rgb, ref_w = view_samples[0]
+    for idx, (sampled, weight) in enumerate(view_samples):
+        if idx > 0:
+            overlap = (ref_w > 0.15) & (weight > 0.15)
+            if np.count_nonzero(overlap) > 200:
+                ref_med = np.median(ref_rgb[overlap], axis=0)
+                cur_med = np.median(sampled[overlap], axis=0)
+                gain = np.clip(ref_med / np.maximum(cur_med, 5.0), 0.78, 1.28)
+                sampled = np.clip(sampled * gain, 0.0, 255.0)
+        accum_rgb += sampled * weight[:, None]
+        accum_w += weight
+
+    # Compute smooth per-texel prior (hair tone on upper/back scalp, skin tone on neck/face)
+    hair_tone = np.asarray(hair_rgb if hair_rgb is not None else skin_rgb, dtype=np.float32)
+    skin_tone = np.asarray(skin_rgb, dtype=np.float32)
+    brow_ref = float(brow_top_y) if brow_top_y is not None else 18.0
+    scalp_blend = (
+        np.clip((tex_pts[:, 1] - (brow_ref - 8.0)) / 24.0, 0.0, 1.0)
+        * np.clip((10.0 - tex_pts[:, 2]) / 35.0, 0.0, 1.0)
+    )[:, None]
+    prior_rgb = np.rint(hair_tone * scalp_blend + skin_tone * (1.0 - scalp_blend)).clip(0, 255).astype(np.uint8)
+
+    atlas = np.empty((tex_size, tex_size, 3), dtype=np.uint8)
+    atlas[:] = skin_rgb
+    atlas_flat = atlas[uv_mask]
+    obs_local = accum_w > 1e-4
+    obs_colors = np.rint(accum_rgb[obs_local] / accum_w[obs_local, None]).clip(0, 255).astype(np.uint8)
+    atlas_flat[obs_local] = obs_colors
+    atlas_flat[~obs_local] = prior_rgb[~obs_local]
+    atlas[uv_mask] = atlas_flat
+
+    observed_in_atlas = np.zeros((tex_size, tex_size), dtype=bool)
+    observed_in_atlas[uv_mask] = obs_local
+
+    # Harmonic boundary inpaint blended into the hair/skin prior for unseen areas
+    inpaint_mask = (~observed_in_atlas).astype(np.uint8) * 255
+    inpainted = cv2.inpaint(atlas, inpaint_mask, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
+    dist_unseen = cv2.distanceTransform((~observed_in_atlas).astype(np.uint8), cv2.DIST_L2, 5)
+    alpha_inpaint = np.exp(-dist_unseen / 36.0)[:, :, None]
+
+    prior_atlas = np.empty((tex_size, tex_size, 3), dtype=np.float32)
+    prior_atlas[:] = skin_tone
+    prior_atlas[uv_mask] = prior_rgb.astype(np.float32)
+
+    final_rgb = np.rint(
+        inpainted.astype(np.float32) * alpha_inpaint + prior_atlas * (1.0 - alpha_inpaint)
+    ).clip(0, 255).astype(np.uint8)
+    final_rgb[observed_in_atlas] = atlas[observed_in_atlas]
+
+    # Dilate UV island edges 3px into empty gutter so bilinear filtering never samples seams
+    gutter_dilated = cv2.dilate(final_rgb, np.ones((5, 5), np.uint8))
+    uv_dilated = cv2.dilate(uv_mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    gutter_only = uv_dilated & ~uv_mask
+    final_rgb[gutter_only] = gutter_dilated[gutter_only]
+
+    coverage = float(np.mean(obs_local))
+    return Image.fromarray(final_rgb, mode="RGB"), coverage
+
+
 def apply_face_texture(
     head_mesh: trimesh.Trimesh,
     observation: FaceLandmarkObservation,
@@ -296,6 +550,11 @@ def apply_face_texture(
     texture_path: Path | None = None,
     observations: list[FaceLandmarkObservation] | None = None,
     view_transforms: list[dict] | None = None,
+    view_cameras: list[dict] | None = None,
+    hair_rgb: list[int] | tuple[int, int, int] | None = None,
+    brow_top_y: float | None = None,
+    has_neck_closeup: bool = False,
+    bake_metrics_out: dict | None = None,
 ) -> trimesh.Scene:
     with Image.open(observation.image_path) as source:
         image = source.convert("RGB")
@@ -312,22 +571,43 @@ def apply_face_texture(
         else sample_skin_color(image, landmarks)
     )
 
-    image_uvs = _vertex_image_uvs(np.asarray(head_mesh.vertices), observation)
-    atlas_uvs = _head_atlas_uvs(np.asarray(head_mesh.vertices), observation)
-    # The control landmarks establish the expected top-to-bottom photo orientation.
-    trimesh_uvs = np.column_stack((atlas_uvs[:, 0], 1.0 - atlas_uvs[:, 1]))
-    trimesh_uvs = np.clip(trimesh_uvs, 1e-5, 1.0 - 1e-5)
-    texture = _full_head_texture(image, landmarks, skin)
-    if observations and view_transforms:
-        texture = _blend_multiview_samples(
-            texture,
-            np.asarray(head_mesh.vertices),
-            np.asarray(head_mesh.vertex_normals),
-            atlas_uvs,
-            observations,
-            view_transforms,
+    gnm_uvs = head_mesh.metadata.get("gnm_uvs")
+    cameras = view_cameras or head_mesh.metadata.get("gnm_view_cameras")
+    if gnm_uvs is not None and cameras:
+        obs_list = observations if observations else [observation]
+        texture, coverage = _bake_native_uv_texture(
+            head_mesh,
+            np.asarray(gnm_uvs, dtype=np.float64),
+            obs_list,
+            cameras,
             skin,
+            hair_rgb=np.asarray(hair_rgb, dtype=np.uint8) if hair_rgb is not None else None,
+            brow_top_y=brow_top_y,
+            has_neck_closeup=has_neck_closeup,
         )
+        trimesh_uvs = np.clip(np.asarray(gnm_uvs, dtype=np.float64), 1e-5, 1.0 - 1e-5)
+        if bake_metrics_out is not None:
+            bake_metrics_out["texture_coverage"] = round(coverage, 4)
+            bake_metrics_out["texture_mode"] = "native_gnm_uv_multiview_rasterized"
+    else:
+        _vertex_image_uvs(np.asarray(head_mesh.vertices), observation)
+        atlas_uvs = _head_atlas_uvs(np.asarray(head_mesh.vertices), observation)
+        # The control landmarks establish the expected top-to-bottom photo orientation.
+        trimesh_uvs = np.column_stack((atlas_uvs[:, 0], 1.0 - atlas_uvs[:, 1]))
+        trimesh_uvs = np.clip(trimesh_uvs, 1e-5, 1.0 - 1e-5)
+        texture = _full_head_texture(image, landmarks, skin)
+        if observations and view_transforms:
+            texture = _blend_multiview_samples(
+                texture,
+                np.asarray(head_mesh.vertices),
+                np.asarray(head_mesh.vertex_normals),
+                atlas_uvs,
+                observations,
+                view_transforms,
+                skin,
+            )
+        if bake_metrics_out is not None:
+            bake_metrics_out["texture_mode"] = "legacy_atlas"
     if texture_path is not None:
         texture_path.parent.mkdir(parents=True, exist_ok=True)
         texture.save(texture_path, format="PNG")
@@ -336,7 +616,7 @@ def apply_face_texture(
         baseColorFactor=[255, 255, 255, 255],
         baseColorTexture=texture,
         metallicFactor=0.0,
-        roughnessFactor=0.86,
+        roughnessFactor=0.84,
     )
 
     head_mesh.visual = trimesh.visual.texture.TextureVisuals(uv=trimesh_uvs, material=material)

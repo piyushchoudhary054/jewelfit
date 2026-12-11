@@ -23,11 +23,12 @@ class EarLandmarkProvider(Protocol):
 class TemplateEarLandmarkProvider:
     provider_name = "template_ear_landmarks"
 
-    def __init__(self, template_factory=get_active_template) -> None:
+    def __init__(self, template_factory=None) -> None:
         self.template_factory = template_factory
 
     def landmarks_for_mesh(self, mesh: trimesh.Trimesh) -> dict:
-        template = self.template_factory()
+        factory = self.template_factory or get_active_template
+        template = factory()
         self.provider_name = template.template_name
         if len(mesh.vertices) == 0:
             return template.default_ear_landmarks()

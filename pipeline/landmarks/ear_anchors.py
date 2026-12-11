@@ -60,6 +60,12 @@ def _surface_frame(
 
 
 def _nose_anchors(mesh: trimesh.Trimesh, session_dir: Path) -> dict:
+    template = get_active_template()
+    nose_solver = getattr(template, "nose_anchors_for_mesh", None)
+    if callable(nose_solver):
+        solved = nose_solver(mesh, offset_mm=0.25)
+        if solved:
+            return solved
     landmarks_path = session_dir / "landmarks.json"
     if not landmarks_path.is_file():
         return {}
@@ -79,12 +85,26 @@ def _neck_chain_anchors(mesh: trimesh.Trimesh) -> list[dict]:
     vertices = np.asarray(mesh.vertices, dtype=np.float64)
     bounds = mesh.bounds
     height = float(bounds[1, 1] - bounds[0, 1])
-    target_y = float(bounds[0, 1] + height * 0.36)
-    band = vertices[np.abs(vertices[:, 1] - target_y) <= max(3.0, height * 0.025)]
+    # Search the neck region below the chin for the narrowest horizontal cross-section (neck waist),
+    # then step slightly down toward the collar base so necklaces rest naturally on the neck/clavicle.
+    y_low = float(bounds[0, 1] + height * 0.16)
+    y_high = float(bounds[0, 1] + height * 0.34)
+    best_y = float(bounds[0, 1] + height * 0.23)
+    best_span = float("inf")
+    for y_cand in np.linspace(y_low, y_high, 12):
+        slab = vertices[np.abs(vertices[:, 1] - y_cand) <= max(4.0, height * 0.025)]
+        if len(slab) < 20:
+            continue
+        span_x = float(np.quantile(slab[:, 0], 0.95) - np.quantile(slab[:, 0], 0.05))
+        if span_x < best_span:
+            best_span = span_x
+            best_y = float(y_cand)
+    target_y = max(float(bounds[0, 1] + height * 0.14), best_y - 12.0)
+    band = vertices[np.abs(vertices[:, 1] - target_y) <= max(4.0, height * 0.03)]
     if len(band) < 24:
         band = vertices[
-            (vertices[:, 1] >= bounds[0, 1] + height * 0.18)
-            & (vertices[:, 1] <= bounds[0, 1] + height * 0.48)
+            (vertices[:, 1] >= bounds[0, 1] + height * 0.15)
+            & (vertices[:, 1] <= bounds[0, 1] + height * 0.35)
         ]
     center_x = float(np.median(band[:, 0]))
     center_z = float(np.median(band[:, 2]))

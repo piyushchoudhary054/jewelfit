@@ -255,3 +255,71 @@ def test_gnm_is_selected_as_the_primary_template():
     from pipeline.templates.flame_adapter import get_active_template
 
     assert isinstance(get_active_template(), GNMHeadAdapter)
+
+
+@pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(), reason="GNM model weights are optional")
+def test_gnm_multiview_perspective_ba_and_nose_ear_anchors():
+    import cv2
+    from scipy.spatial.transform import Rotation
+    from pipeline.templates.gnm_landmarks_map import (
+        EXTRA_SURFACE_LANDMARKS,
+        HEAD_SPARSE_68_INDICES,
+        HEAD_SPARSE_68_WEIGHTS,
+    )
+
+    template = GnmTemplateAdapter()
+    rng = np.random.default_rng(7)
+    gt_identity = np.zeros(len(template._model["identity_names"]), dtype=np.float64)
+    gt_identity[:8] = [0.9, -0.6, 0.4, -0.5, 0.3, -0.2, 0.25, -0.15]
+    gt_verts = template._generate_vertices(gt_identity)
+
+    # Project 478 MediaPipe-compatible landmarks into 3 perspective views
+    re_c = gt_verts[template._group("right_eye") > 0.5].mean(axis=0)
+    le_c = gt_verts[template._group("left_eye") > 0.5].mean(axis=0)
+    lm68 = np.einsum("kw,kwc->kc", HEAD_SPARSE_68_WEIGHTS, gt_verts[HEAD_SPARSE_68_INDICES])
+
+    from pipeline.templates.gnm_landmarks_map import _SPARSE_68_MEDIAPIPE_SPEC
+
+    W, H = 640, 480
+    f = 680.0
+    K = np.array([[f, 0.0, W * 0.5], [0.0, f, H * 0.5], [0.0, 0.0, 1.0]])
+    norm_views = []
+    for yaw_deg in (0.0, -35.0, 35.0):
+        R = Rotation.from_euler("yx", [yaw_deg, 180.0], degrees=True).as_matrix()
+        t = np.array([0.0, 295.0, 620.0]) - R @ np.array([0.0, 295.0, 0.0])
+        t = np.array([0.0, 0.0, 650.0]) - R @ np.array([0.0, 290.0, 100.0])
+        # Build synthetic 478 normalized coords matching the spec
+        norm = np.full((478, 3), 0.5, dtype=np.float64)
+        for idx_68, spec in enumerate(_SPARSE_68_MEDIAPIPE_SPEC):
+            cam = R @ lm68[idx_68] + t
+            u = (f * cam[0] / cam[2] + W * 0.5) / W
+            v = (f * cam[1] / cam[2] + H * 0.5) / H
+            targets = list(spec) if isinstance(spec, tuple) else [spec]
+            for mp_i in targets:
+                norm[mp_i] = [u, v, 0.0]
+        for mp_i, pt_3d in ((468, re_c), (473, le_c)):
+            cam = R @ pt_3d + t
+            norm[mp_i] = [(f * cam[0] / cam[2] + W * 0.5) / W, (f * cam[1] / cam[2] + H * 0.5) / H, 0.0]
+        for mp_i, gnm_vi, _ in EXTRA_SURFACE_LANDMARKS:
+            cam = R @ gt_verts[gnm_vi] + t
+            norm[mp_i] = [(f * cam[0] / cam[2] + W * 0.5) / W, (f * cam[1] / cam[2] + H * 0.5) / H, 0.0]
+        norm_views.append(norm)
+
+    mesh = template.generate_mesh(
+        {
+            "normalized_landmarks_views": norm_views,
+            "image_sizes_views": [(W, H)] * 3,
+            "view_names_views": ["front", "left_45", "right_45"],
+        }
+    )
+    assert template.last_fit_metrics["fitting_mode"] == "multiview_perspective_ba"
+    assert template.last_fit_metrics["mean_reprojection_error_px"] < 2.5
+    assert "gnm_uvs" in mesh.metadata
+    assert len(template.last_view_cameras) == 3
+
+    ear_anchors = template.ear_landmarks_for_mesh(mesh, offset_mm=0.3)
+    nose_anchors = template.nose_anchors_for_mesh(mesh, offset_mm=0.25)
+    assert {"nose_pin_left", "nose_pin_right", "nose_septum"} == set(nose_anchors)
+    for side in ("left", "right"):
+        assert ear_anchors[side]["lobe_tip"]["normal_xyz"][0] * (-1.0 if side == "left" else 1.0) > 0.5
+

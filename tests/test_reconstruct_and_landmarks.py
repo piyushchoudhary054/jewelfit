@@ -256,10 +256,10 @@ def test_synthetic_proxy_reconstruction_and_anchor_accuracy(tmp_path, monkeypatc
         mesh = loaded
     assert len(mesh.vertices) > 100
 
-    from pipeline.landmarks import ear_annotation
+    from pipeline.landmarks import ear_anchors
 
     monkeypatch.setattr(
-        ear_annotation,
+        ear_anchors,
         "get_active_template",
         ParametricHeadEarProxy,
     )

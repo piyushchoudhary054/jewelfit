@@ -129,31 +129,54 @@ class NeuralFallbackBackend(ReconstructionBackend):
                 np.max(face_observation.points_xyz[brow_indices, 1])
             )
         save_appearance(appearance, session_dir / "appearance.json")
+
+        # Cap multi-view BA/baking at up to 7 yaw-diverse sharpest frames for 6GB/15GB efficiency
+        fit_observations = observations
+        if len(observations) > 7:
+            selected_obs: list[FaceLandmarkObservation] = [observations[0]]
+            remaining = sorted(
+                observations[1:],
+                key=lambda item: item.quality_score,
+                reverse=True,
+            )
+            yaw_buckets: dict[int, FaceLandmarkObservation] = {}
+            for item in remaining:
+                bucket = int(round(item.yaw_deg / 15.0))
+                if bucket not in yaw_buckets:
+                    yaw_buckets[bucket] = item
+                if len(yaw_buckets) >= 6:
+                    break
+            selected_obs.extend(yaw_buckets.values())
+            fit_observations = selected_obs[:7]
+
         shape_params: dict = {}
         if face_observation is not None:
+            image_sizes = []
+            for item in fit_observations:
+                with Image.open(item.image_path) as obs_img:
+                    image_sizes.append(obs_img.size)
             shape_params = {
                 "face_landmarks_xyz": face_observation.points_xyz,
                 "face_type": appearance["face_type"],
                 "face_ratios": appearance["face_ratios"],
+                "normalized_landmarks_views": [item.normalized_xyz for item in fit_observations],
+                "image_sizes_views": image_sizes,
+                "view_names_views": [item.view_name for item in fit_observations],
             }
-            if len(observations) > 1:
+            if len(fit_observations) > 1:
                 shape_params["face_landmarks_views_xyz"] = [
-                    item.points_xyz for item in observations
+                    item.points_xyz for item in fit_observations
                 ]
                 shape_params["front_view_index"] = 0
 
         template = get_active_template()
         generate_eye_meshes = getattr(template, "generate_eye_meshes", None)
         has_gnm_eyes = callable(generate_eye_meshes)
-        if cameras_file.exists():
-            # Keep the template as the only skin surface: sparse silhouettes do
-            # not form a watertight, texture-compatible head shell.
-            base_mesh = template.generate_mesh(shape_params=shape_params)
-            mesh = base_mesh
-        else:
-            mesh = template.generate_mesh(shape_params=shape_params)
-        reproj_err = None
-        if face_observation is not None:
+        mesh = template.generate_mesh(shape_params=shape_params)
+
+        fit_metrics = getattr(template, "last_fit_metrics", {})
+        reproj_err = fit_metrics.get("mean_reprojection_error_px")
+        if reproj_err is None and face_observation is not None:
             with Image.open(face_observation.image_path) as reference_image:
                 image_width, image_height = reference_image.size
             design = np.column_stack(
@@ -171,6 +194,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
             )
 
         texture_path = session_dir / "face_texture.png"
+        bake_metrics: dict = {}
         if face_observation is not None:
             scene = apply_face_texture(
                 mesh,
@@ -178,8 +202,13 @@ class NeuralFallbackBackend(ReconstructionBackend):
                 skin_rgb=appearance["skin_rgb"],
                 include_eyeballs=not has_gnm_eyes,
                 texture_path=texture_path,
-                observations=observations,
+                observations=fit_observations,
                 view_transforms=getattr(template, "last_view_transforms", []),
+                view_cameras=getattr(template, "last_view_cameras", []),
+                hair_rgb=appearance["hair_color_rgb"],
+                brow_top_y=appearance.get("brow_top_y"),
+                has_neck_closeup=("neck_upper_chest" in view_names.values()),
+                bake_metrics_out=bake_metrics,
             )
         else:
             scene = apply_skin_material(mesh, appearance["skin_rgb"])
@@ -196,11 +225,15 @@ class NeuralFallbackBackend(ReconstructionBackend):
             brow_top_y=appearance.get("brow_top_y"),
             hair_rgb=appearance["hair_color_rgb"],
             hair_volume_mm=4.5 if appearance["hair_length"] == "long" else 2.5,
+            hairline_above_brow_mm=appearance.get("hairline_above_brow_mm"),
         )
         scene.add_geometry(hair_mesh, node_name="hair_mesh", geom_name="hair_mesh")
 
         out_glb = session_dir / "reconstructed.glb"
         scene.export(out_glb)
+        from pipeline.reconstruct.face_texture import clamp_glb_texture_wrapping
+
+        clamp_glb_texture_wrapping(out_glb)
 
         capture_mode = input_manifest.get(
             "capture_mode",
@@ -246,6 +279,7 @@ class NeuralFallbackBackend(ReconstructionBackend):
         )
         metrics = {
             **fit_metrics,
+            **bake_metrics,
             "capture_mode": capture_mode,
             "view_count": len(observations),
             "landmark_count": sum(len(item.points_xyz) for item in observations),
